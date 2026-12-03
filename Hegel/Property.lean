@@ -28,6 +28,7 @@ structure Property.Context where
   covers : IO.Ref (Array CoverEntry)
   features : IO.Ref (Array (String × FeatureValue))
   observations : IO.Ref (Array (String × FeatureValue))
+  arguments : IO.Ref (Array (Option String × String))
   maxTarget : IO.Ref (Option Float)
   signature : IO.Ref (Option String)
   traceObservations : Bool := false
@@ -53,6 +54,7 @@ def Context.new (session : Internal.Session.type) (settings : Settings := {})
     cleanupDiagnostics := ← IO.mkRef #[], forks := ← IO.mkRef #[]
     labels := ← IO.mkRef #[], covers := ← IO.mkRef #[]
     features := ← IO.mkRef #[], observations := ← IO.mkRef #[]
+    arguments := ← IO.mkRef #[]
     maxTarget := ← IO.mkRef none, signature := ← IO.mkRef none
     traceObservations, forwardNativeEvents }
 
@@ -127,15 +129,25 @@ def nested (action : Property α) : Property α := fun context ↦
 def withScope (scope : Scope) (action : Property α) : Property α := fun context ↦
   action { context with scope }
 
+/-- Record a structured drawn argument when observation tracing is active. -/
+def recordArgument (label? : Option String) (rendered : String) : Property Unit := do
+  let context ← getContext
+  if context.traceObservations then
+    context.arguments.modify (·.push (label?, rendered))
+
 /-- Draw and retain the final counterexample's value in the failure report. -/
 def forAll [Repr α] (gen : Gen α) (label : String := "value") : Property α := do
   let (value, refs) ← drawWithProvenance gen
-  note (.drawn refs) s!"{label} = {reprStr value}"
+  let rendered := reprStr value
+  note (.drawn refs) s!"{label} = {rendered}"
+  recordArgument (if label.isEmpty then none else some label) rendered
   return value
 
 def forAllWithLabel (render : α → String) (label : String) (gen : Gen α) : Property α := do
   let (value, refs) ← drawWithProvenance gen
-  note (.drawn refs) s!"{label} = {render value}"
+  let rendered := render value
+  note (.drawn refs) s!"{label} = {rendered}"
+  recordArgument (if label.isEmpty then none else some label) rendered
   return value
 
 def forAllWith (render : α → String) (gen : Gen α) : Property α :=

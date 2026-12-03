@@ -87,6 +87,26 @@ def safeFileName (property : String) : String :=
   let stem := if cleaned.isEmpty || cleaned == "." || cleaned == ".." then "property" else cleaned
   s!"{stem}-{hex64 (fnv1a64 property.toUTF8)}.jsonl"
 
+/-- Assign positional fallback keys (`arg1`, `arg2`, ...) to unlabeled draws and deterministically
+disambiguate duplicate keys (`key`, `key_2`, ...), preserving labels containing `" = "` verbatim. -/
+def finalizeArguments (raw : Array (Option String × String)) : Array (String × String) := Id.run do
+  let mut out : Array (String × String) := #[]
+  let mut usedKeys : Array String := #[]
+  let mut drawIdx : Nat := 0
+  for (label?, value) in raw do
+    drawIdx := drawIdx + 1
+    let baseKey := match label? with
+      | some lbl => if lbl.isEmpty then s!"arg{drawIdx}" else lbl
+      | none => s!"arg{drawIdx}"
+    let mut key := baseKey
+    let mut suffix := 2
+    while usedKeys.contains key do
+      key := s!"{baseKey}_{suffix}"
+      suffix := suffix + 1
+    usedKeys := usedKeys.push key
+    out := out.push (key, value)
+  return out
+
 private def splitFirstEq (s : String) : Option (String × String) :=
   match s.splitOn " = " with
   | head :: tail :: rest =>
@@ -94,32 +114,19 @@ private def splitFirstEq (s : String) : Option (String × String) :=
     else some (head, String.intercalate " = " (tail :: rest))
   | _ => none
 
-/-- Extract structured `(name, renderedValue)` argument bindings from drawn journal notes.
-Labeled draws (`Property.forAll`) retain their label, source-tagged draws (`forAll!`, `property%`,
-`spec_check%`) use positional names (`arg1`, `arg2`, ...), and duplicate keys are disambiguated
-deterministically. -/
+/-- Fallback argument extraction from drawn journal notes when structured argument tracking was not
+recorded (e.g., manually constructed `Note` arrays). -/
 def extractArguments (notes : Array Note) : Array (String × String) := Id.run do
-  let mut out : Array (String × String) := #[]
-  let mut usedKeys : Array String := #[]
-  let mut drawIdx : Nat := 0
+  let mut raw : Array (Option String × String) := #[]
   for note in notes do
     if note.isDrawn then
-      drawIdx := drawIdx + 1
-      let (baseKey, value) :=
-        if note.source.isNone then
-          match splitFirstEq note.text with
-          | some (lbl, val) => (lbl, val)
-          | none => (s!"arg{drawIdx}", note.text)
-        else
-          (s!"arg{drawIdx}", note.text)
-      let mut key := baseKey
-      let mut suffix := 2
-      while usedKeys.contains key do
-        key := s!"{baseKey}_{suffix}"
-        suffix := suffix + 1
-      usedKeys := usedKeys.push key
-      out := out.push (key, value)
-  return out
+      if note.source.isNone then
+        match splitFirstEq note.text with
+        | some (lbl, val) => raw := raw.push (some lbl, val)
+        | none => raw := raw.push (none, note.text)
+      else
+        raw := raw.push (none, note.text)
+  return finalizeArguments raw
 
 def labelStatToJson (s : LabelStat) : Json :=
   Json.mkObj [

@@ -617,6 +617,19 @@ def run : IO Unit := do
   let gsDiffJson ← IO.ofExcept (Lean.Json.parse gsDiff.toJson.compress)
   require ((gsDiffJson.getObjValAs? String "candidate_label").toOption == some "node-biased")
     s!"GenStats.ReportDiff JSON mismatch: {gsDiffJson.compress}"
+  -- Boundary inputs for `GenStats.Report.diff`: 0-draw empty reports and disjoint categories.
+  let emptyGsDiff := GenStats.Report.diff zeroDraws zeroDraws
+  require (emptyGsDiff.drawsDelta == 0 && emptyGsDiff.categoryDeltas.isEmpty &&
+    emptyGsDiff.choicesP50Delta.isNone && (Lean.Json.parse emptyGsDiff.toJson.compress).isOk)
+    s!"Empty GenStats.Report.diff failed: {emptyGsDiff.render}"
+  let disjBase : GenStats.Report := { label := "a", draws := 10, succeeded := 10, categories := #[("onlyA", 10)] }
+  let disjCand : GenStats.Report := { label := "b", draws := 10, succeeded := 10, categories := #[("onlyB", 10)] }
+  let disjGsDiff := GenStats.Report.diff disjBase disjCand
+  require (disjGsDiff.categoryDeltas.size == 2 &&
+    disjGsDiff.render.contains "onlyA: 100.0% -> 0.0% (-100.0%" &&
+    disjGsDiff.render.contains "onlyB: 0.0% -> 100.0% (+100.0%" &&
+    (Lean.Json.parse disjGsDiff.toJson.compress).isOk)
+    s!"Disjoint GenStats.Report.diff failed:\n{disjGsDiff.render}"
   IO.println "ok: model/GenStats pure, native, diff (text + JSON), and JSON export"
 
   -- F. `Tuning` JSON round-trip and runtime `hillClimbTuning`.

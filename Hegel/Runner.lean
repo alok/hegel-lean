@@ -26,6 +26,7 @@ structure CaseResult where
   covers : Array CoverEntry := #[]
   features : Array (String × FeatureValue) := #[]
   observations : Array (String × FeatureValue) := #[]
+  arguments : Array (Option String × String) := #[]
   maxTarget : Option Float := none
   deriving Repr, Inhabited
 
@@ -186,15 +187,18 @@ private def outcomeName : Outcome → String
 
 private def formatSignedFloat1 (x : Float) : String :=
   if x.isNaN || x.isInf then Telemetry.formatFloat1 x
-  else if x < 0.0 then Telemetry.formatFloat1 x
-  else "+" ++ Telemetry.formatFloat1 x
+  else
+    let s := Telemetry.formatFloat1 x
+    if s.startsWith "-" then s else "+" ++ s
 
 private def formatSignedInt (d : Int) : String :=
   if d < 0 then toString d else s!"+{d}"
 
 private def optFloatDelta (a b : Option Float) : Option Float :=
   match a, b with
-  | some x, some y => some (y - x)
+  | some x, some y =>
+    let d := y - x
+    if d.isNaN || d.isInf then none else some d
   | _, _ => none
 
 private def optFloatToJson : Option Float → Lean.Json
@@ -511,18 +515,19 @@ private def execute (session : Internal.Session.type) (property : Property Unit)
   let covers ← context.covers.get
   let features ← context.features.get
   let observations ← context.observations.get
+  let arguments ← context.arguments.get
   let maxTarget ← context.maxTarget.get
   let annotations := (notes.filter fun note ↦ !note.isFailure).map (·.text)
   let caseResult : CaseResult := match result with
-    | .ok () => { status := .passed, annotations, notes, events, labels, covers, features, observations, maxTarget }
-    | .error .discard => { status := .discarded, annotations, notes, events, labels, covers, features, observations, maxTarget }
-    | .error .overrun => { status := .overrun, annotations, notes, events, labels, covers, features, observations, maxTarget }
+    | .ok () => { status := .passed, annotations, notes, events, labels, covers, features, observations, arguments, maxTarget }
+    | .error .discard => { status := .discarded, annotations, notes, events, labels, covers, features, observations, arguments, maxTarget }
+    | .error .overrun => { status := .overrun, annotations, notes, events, labels, covers, features, observations, arguments, maxTarget }
     | .error (.failure origin message) =>
-      { status := .failed, origin, message, annotations, notes, events, labels, covers, features, observations, maxTarget }
-    | .error (.error message) => { status := .error, message, annotations, notes, events, labels, covers, features, observations, maxTarget }
+      { status := .failed, origin, message, annotations, notes, events, labels, covers, features, observations, arguments, maxTarget }
+    | .error (.error message) => { status := .error, message, annotations, notes, events, labels, covers, features, observations, arguments, maxTarget }
     | .error _ => {
         status := .error, message := "Recursive retry escaped its generator"
-        annotations, notes, events, labels, covers, features, observations, maxTarget }
+        annotations, notes, events, labels, covers, features, observations, arguments, maxTarget }
   let nativeStatus := match caseResult.status with
     | .passed => 0
     | .discarded => 1
@@ -675,7 +680,8 @@ def checkWithSink (name : String) (property : Property Unit)
             status := caseStatusOpenPBTStats result.status
             statusReason := if result.status == .failed || result.status == .error then result.message else ""
             representation := String.intercalate ", " result.annotations.toList
-            arguments := Telemetry.extractArguments result.notes
+            arguments := if result.arguments.isEmpty then Telemetry.extractArguments result.notes
+              else Telemetry.finalizeArguments result.arguments
             howGenerated := caseHowGenerated
             labels := result.labels
             covers := result.covers

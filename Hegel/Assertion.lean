@@ -37,7 +37,9 @@ def propAt [Monad m] [MonadAssertion m] (proposition : Prop) [Decidable proposit
 
 def forAllAt [Repr α] (gen : Gen α) (source : SourceLocation) : Property α := do
   let (value, refs) ← Property.drawWithProvenance gen
-  Property.note (.drawn refs) (reprStr value) (some source)
+  let rendered := reprStr value
+  Property.note (.drawn refs) rendered (some source)
+  Property.recordArgument none rendered
   return value
 
 end Hegel.Assertion

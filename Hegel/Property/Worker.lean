@@ -12,6 +12,7 @@ structure Result (α : Type) where
   covers : Array CoverEntry := #[]
   features : Array (String × FeatureValue) := #[]
   observations : Array (String × FeatureValue) := #[]
+  arguments : Array (Option String × String) := #[]
   maxTarget : Option Float := none
 
 def native (action : EIO Internal.EngineError α) : EIO Abort α :=
@@ -57,6 +58,7 @@ def run (context : Context) (action : Property α) : BaseIO (Result α) := do
   context.covers.set #[]
   context.features.set #[]
   context.observations.set #[]
+  context.arguments.set #[]
   context.maxTarget.set none
   let outcome ← runInContext context action
   return {
@@ -64,6 +66,7 @@ def run (context : Context) (action : Property α) : BaseIO (Result α) := do
     cleanupDiagnostics := ← context.cleanupDiagnostics.get
     labels := ← context.labels.get, covers := ← context.covers.get
     features := ← context.features.get, observations := ← context.observations.get
+    arguments := ← context.arguments.get
     maxTarget := ← context.maxTarget.get }
 
 /-- Merge a completed worker at the join point, retaining its local event ordering. -/
@@ -75,6 +78,7 @@ def fold (index : Nat) (result : Result α) (label : String := "Branch") : Prope
   parent.covers.modify (· ++ result.covers)
   parent.features.modify (· ++ result.features)
   parent.observations.modify (· ++ result.observations)
+  parent.arguments.modify (· ++ result.arguments)
   if let some s := result.maxTarget then
     parent.maxTarget.modify fun prev => some (match prev with | some b => max b s | none => s)
   let offset ← parent.clock.get

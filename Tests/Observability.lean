@@ -216,13 +216,17 @@ def run : IO Unit := do
     let _ ← forAll (pure (1 : Nat)) "value"
     let _ ← forAll (pure (2 : Nat)) "value"
     let _ ← forAll! (pure "c = d")
+    let _ ← forAll (pure (7 : Nat)) "a = b"
+    let _ ← forAll (pure (9 : Nat)) ""
+    let _ ← Property.Branch.concurrently (forAll (pure (11 : Nat)) "branchArg") (pure ())
     pure ()
   ) (some { onCase := fun c => argCases.modify (·.push c) }) { settings with maxExamples := 3 }
   require argRep.isSuccess argRep.render
   let acs ← argCases.get
   require (!acs.isEmpty) "Expected captured argument cases"
   let expectedArgs : Array (String × String) :=
-    #[("x", "42"), ("msg", "\"a = b\""), ("value", "1"), ("value_2", "2"), ("arg5", "\"c = d\"")]
+    #[("x", "42"), ("msg", "\"a = b\""), ("value", "1"), ("value_2", "2"), ("arg5", "\"c = d\""),
+      ("a = b", "7"), ("arg7", "9"), ("branchArg", "11")]
   require (acs[0]!.arguments == expectedArgs)
     s!"Unexpected extracted arguments: {reprStr acs[0]!.arguments} vs {reprStr expectedArgs}"
   let argJson := Telemetry.observationCaseToOpenPBTStatsJson 1700000001.0 acs[0]!
@@ -230,7 +234,10 @@ def run : IO Unit := do
     | throw (IO.userError "Missing arguments object in argJson")
   require ((parsedArgObj.getObjValAs? String "msg").toOption == some "\"a = b\"" &&
     (parsedArgObj.getObjValAs? String "value_2").toOption == some "2" &&
-    (parsedArgObj.getObjValAs? String "arg5").toOption == some "\"c = d\"")
+    (parsedArgObj.getObjValAs? String "arg5").toOption == some "\"c = d\"" &&
+    (parsedArgObj.getObjValAs? String "a = b").toOption == some "7" &&
+    (parsedArgObj.getObjValAs? String "arg7").toOption == some "9" &&
+    (parsedArgObj.getObjValAs? String "branchArg").toOption == some "11")
     s!"Serialized arguments mismatch: {parsedArgObj.compress}"
 
   -- Verify collision-resistant, deterministic `Telemetry.safeFileName`.
@@ -604,6 +611,32 @@ def run : IO Unit := do
     failDiff.resolvedFailureOrigins == #["bug/old"] &&
     failDiff.persistingFailureOrigins == #["bug/shared"])
     s!"Unexpected failure origin diff: {reprStr failDiff}"
+
+  -- Boundary inputs for `Report.diff`: empty reports, disjoint sets, NaN feature, and tiny negative delta rounding to +0.0.
+  let emptyRep : Report := { name := "empty", outcome := .passed }
+  let emptyDiff := Report.diff emptyRep emptyRep
+  require (emptyDiff.labelDeltas.isEmpty && emptyDiff.coverDeltas.isEmpty && emptyDiff.featureDeltas.isEmpty &&
+    emptyDiff.evaluationsDelta == 0 && (Lean.Json.parse emptyDiff.toJson.compress).isOk)
+    s!"Empty Report.diff failed: {emptyDiff.render}"
+  let nanBase : Report := {
+    name := "nan-base", outcome := .passed
+    covers := #[{ name := "only-base", hits := 5, total := 10, minPercent := 10.0, satisfied := true }]
+    features := #[{ name := "f", count := 1, min := 0.0, p50 := 0.0 / 0.0, p90 := 1.0, max := 1.0, mean := 0.001 }]
+  }
+  let nanCand : Report := {
+    name := "nan-cand", outcome := .passed
+    covers := #[{ name := "only-cand", hits := 0, total := 10, minPercent := 10.0, satisfied := false }]
+    features := #[{ name := "f", count := 1, min := 0.0, p50 := 5.0, p90 := 1.0, max := 1.0, mean := 0.0 }]
+  }
+  let nanDiff := Report.diff nanBase nanCand
+  let some fNan := nanDiff.featureDeltas.find? (·.name == "f")
+    | throw (IO.userError "Missing 'f' feature delta in nanDiff")
+  require (fNan.deltaP50.isNone && (Lean.Json.parse nanDiff.toJson.compress).isOk)
+    s!"NaN feature delta should yield none and valid JSON: {reprStr fNan}"
+  let nanRendered := nanDiff.render
+  require (nanRendered.contains "[removed] only-base" && nanRendered.contains "[new LOW] only-cand" &&
+    nanRendered.contains "mean 0.0->0.0 (+0.0)")
+    s!"Unexpected boundary ReportDiff.render:\n{nanRendered}"
 
   -- `HEGEL_FILTER`: matching, comma-separated, skipping unmatched failing tests, and 0-match rejection.
   let suite : Array Test := #[

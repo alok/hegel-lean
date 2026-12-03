@@ -19,7 +19,9 @@ LEAN_EXPORT lean_obj_res lean_hegel_configure(b_lean_obj_arg handle,
 #define SET(expr) do { hegel_result_t rc = (expr); \
     if (rc != HEGEL_OK) return hegel_lean_engine_error(s, rc); } while (0)
     SET(hegel_settings_set_backend(ctx, settings, backend));
-    SET(hegel_settings_set_verbosity(ctx, settings, verbosity));
+    bool suppress = (verbosity == HEGEL_VERBOSITY_NORMAL || verbosity == HEGEL_VERBOSITY_QUIET);
+    hegel_lean_set_suppress_verbose(s, suppress);
+    SET(hegel_settings_set_verbosity(ctx, settings, suppress ? HEGEL_VERBOSITY_VERBOSE : verbosity));
     SET(hegel_settings_set_derandomize(ctx, settings, derandomize));
     SET(hegel_settings_set_show_statistics(ctx, settings, show_statistics));
     SET(hegel_settings_set_unbounded_choices(ctx, settings, unbounded_choices));

@@ -24,4 +24,5 @@ hegel_result_t hegel_lean_free_resource(session *s, uint64_t id);
 void hegel_lean_record_pool_event(session *s, uint32_t kind, uint64_t pool, uint64_t index,
     uint64_t source_pool, uint64_t source_index);
 uint64_t hegel_lean_fresh_pool_id(session *s);
+void hegel_lean_set_suppress_verbose(session *s, bool suppress);
 #endif

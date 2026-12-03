@@ -90,5 +90,7 @@ opaque drainPoolEvents (s : @& Session.type) : EIO EngineError (Array NativePool
 
 @[extern "lean_hegel_output"]
 opaque output (s : @& Session.type) : EIO EngineError String
+@[extern "lean_hegel_phase"]
+opaque phase (s : @& Session.type) : EIO EngineError UInt32
 
 end Hegel.Internal

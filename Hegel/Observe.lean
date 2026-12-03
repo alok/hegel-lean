@@ -17,8 +17,12 @@ First-class observability primitives inspired by Ephyra and OpenPBTStats:
 
 namespace Hegel.Property
 
+/-- Injectively escape embedded NULs for `libhegel`'s NUL-terminated C-string API while
+leaving ordinary labels (without `\` or `\x00`) untouched. -/
 private def sanitizeNativeLabel (name : String) : String :=
-  if name.contains '\x00' then name.replace "\x00" "\\0" else name
+  if name.contains '\x00' || name.contains '\\' then
+    (name.replace "\\" "\\\\").replace "\x00" "\\0"
+  else name
 
 /-- Tag the current test case with `name`. Passing-case shares appear in `Report.labels`,
 and are forwarded to `libhegel`'s native `hegel_event` statistics when enabled. -/

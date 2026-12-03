@@ -366,7 +366,7 @@ def run : IO Unit := do
   require (gsDisc.succeeded == 40 && gsDisc.discarded > 0 && gsDisc.draws == gsDisc.succeeded + gsDisc.discarded + gsDisc.outOfFuel)
     s!"Native genStats misreported discards: {reprStr gsDisc}"
 
-  -- Verify worker-branch observations fold back into the root campaign report.
+  -- Verify worker-branch observations fold back into the root campaign report AND native stats.
   let branchObs ← check "concurrent branch labels" (do
     let _ ← Property.Branch.concurrently (do label "left-branch"; featureNat "left-v" 1)
       (do label "right-branch"; featureNat "right-v" 2)
@@ -375,6 +375,20 @@ def run : IO Unit := do
   require branchObs.isSuccess branchObs.render
   require (branchObs.labels.any (·.name == "left-branch") && branchObs.labels.any (·.name == "right-branch"))
     s!"Concurrent branch labels did not fold: {reprStr branchObs.labels}"
+  require (branchObs.engineOutput.contains "left-branch" && branchObs.engineOutput.contains "right-branch" &&
+    branchObs.engineOutput.contains "left-v" && branchObs.engineOutput.contains "right-v")
+    s!"Concurrent cloned-handle events missing from native engineOutput:\n{branchObs.engineOutput}"
+  require (!branchObs.engineOutput.contains "Starting phase:" && !branchObs.engineOutput.contains "Running test case")
+    s!"Quiet/normal verbosity leaked internal verbose lines into engineOutput:\n{branchObs.engineOutput}"
+
+  -- Explicit verbose mode must still surface engine phase/case lines.
+  let verboseRep ← check "explicit verbose output" (do
+    let n ← forAll! (Gen.nat 0 5)
+    assertProp! (n ≤ 5)
+  ) { settings with maxExamples := 5, verbosity := .verbose }
+  require verboseRep.isSuccess verboseRep.render
+  require (verboseRep.engineOutput.contains "Starting phase: Generate")
+    s!"Explicit verbose mode did not emit phase markers:\n{verboseRep.engineOutput}"
 
   -- 7. Native libhegel event/statistics forwarding (`hegel_event`, `hegel_event_value`, `showStatistics`).
   let nativeStatsRep ← check "native statistics output" (do
@@ -383,8 +397,10 @@ def run : IO Unit := do
     classify (n % 2 != 0) "native-odd"
     featureNat "native-n" n
     featureText "native-cat" (if n < 5 then "lo" else "hi")
-    -- Embedded NULs and non-finite floats must never abort a property via native event forwarding.
+    -- Embedded NULs and non-finite floats must never abort a property via native event forwarding,
+    -- and `"nul\x00label"` must stay distinct from literal `"nul\\0label"` in native statistics.
     label "nul\x00label"
+    label "nul\\0label"
     feature "nul\x00feat" 2.5
     feature "bad-float" (0.0 / 0.0)
     feature "bad-inf" (1.0 / 0.0)
@@ -394,10 +410,13 @@ def run : IO Unit := do
   require (nativeStatsRep.engineOutput.contains "Statistics" &&
     nativeStatsRep.engineOutput.contains "native-even" &&
     nativeStatsRep.engineOutput.contains "native-n" &&
-    nativeStatsRep.engineOutput.contains "native-cat=")
-    s!"Expected native libhegel statistics in engineOutput, got:\n{nativeStatsRep.engineOutput}"
-  require (nativeStatsRep.labels.any (·.name == "nul\x00label"))
-    "Exact Lean label with embedded NUL was not preserved"
+    nativeStatsRep.engineOutput.contains "native-cat=" &&
+    nativeStatsRep.engineOutput.contains "* nul\\0label:" &&
+    nativeStatsRep.engineOutput.contains "* nul\\\\0label:")
+    s!"Expected distinct native libhegel statistics in engineOutput, got:\n{nativeStatsRep.engineOutput}"
+  require (nativeStatsRep.labels.any (·.name == "nul\x00label") &&
+    nativeStatsRep.labels.any (·.name == "nul\\0label"))
+    "Exact Lean labels with embedded NUL and backslash were not preserved"
 
   -- Direct FFI negative controls: embedded NUL and non-finite float must return HEGEL_E_INVALID_ARG (-5).
   let ffiSession ← (Internal.openSession 5 42 true "" "ffi-event-check" false 4 0).toIO (IO.userError ∘ toString)
@@ -483,10 +502,58 @@ def run : IO Unit := do
     | throw (IO.userError "missing 'n' feature in multiRep")
   require (lblM.count == 10 && lblM.total == 10 && covM.total == 10 && featM.count == 10)
     s!"Shrink probes contaminated multiRep stats: lbl={reprStr lblM}, cov={reprStr covM}, feat={reprStr featM}"
+  -- Early-exhausted multi-failure mode: generation ends before reaching `maxExamples` due to
+  -- high discards (`genPassed == 0`), yet subsequent passing shrink probes (`stats.valid > 0`)
+  -- must NEVER contaminate generation-phase labels/covers/features or be tagged `"generate"`.
+  let earlyExhaustCases ← IO.mkRef (#[] : Array ObservationCase)
+  let earlyExhaustRep ← checkWithSink "shrink-isolation-early-exhaust" (do
+    let n ← forAll! (Gen.nat 0 1000)
+    assume (n >= 950)
+    label "seen-early"
+    cover (n < 970) "in-window" 1.0
+    featureNat "n-early" n
+    assertProp! (n < 970)
+  ) (some { onCase := fun c => earlyExhaustCases.modify (·.push c) })
+    { settings with maxExamples := 100, reportMultipleFailures := true
+                    suppressHealthCheck := #[.filterTooMuch] }
+  require (earlyExhaustRep.outcome == .failed) earlyExhaustRep.render
+  let eecs ← earlyExhaustCases.get
+  let eeGenPassed := (eecs.filter fun c => c.status == "passed" && c.howGenerated == "generate").size
+  let eeShrinkPassed := (eecs.filter fun c => c.status == "passed" && c.howGenerated == "shrink").size
+  require (eeShrinkPassed > 0 && earlyExhaustRep.stats.valid == eeGenPassed + eeShrinkPassed &&
+    eeGenPassed < 100)
+    s!"Expected early-exhausted multi-failure shrink probes: gen={eeGenPassed}, shrink={eeShrinkPassed}, valid={earlyExhaustRep.stats.valid}"
+  if eeGenPassed == 0 then
+    require (earlyExhaustRep.labels.isEmpty && earlyExhaustRep.covers.isEmpty && earlyExhaustRep.features.isEmpty)
+      s!"Early-exhausted multi-failure shrink probes contaminated empty gen stats: labels={reprStr earlyExhaustRep.labels}, features={reprStr earlyExhaustRep.features}"
+  else
+    let some lblEE := earlyExhaustRep.labels.find? (·.name == "seen-early")
+      | throw (IO.userError "missing 'seen-early' label")
+    let some featEE := earlyExhaustRep.features.find? (·.name == "n-early")
+      | throw (IO.userError "missing 'n-early' feature")
+    require (lblEE.count == eeGenPassed && lblEE.total == eeGenPassed && featEE.count == eeGenPassed)
+      s!"Early-exhausted multi-failure shrink probes contaminated stats: lbl={reprStr lblEE}, feat={reprStr featEE}, gen={eeGenPassed}"
+
+  -- Database reuse phase must be tagged `"reuse"` in OpenPBTStats cases.
+  let reuseDb := tmpDir / "reuse-phase-db"
+  let reuseFail ← check "reuse-phase-prop" shrinkProp
+    { settings with maxExamples := 20, database := some reuseDb, databaseKey := some "reuse-phase-key" }
+  require (reuseFail.outcome == .failed) reuseFail.render
+  let reuseCases ← IO.mkRef (#[] : Array ObservationCase)
+  let reuseAgain ← checkWithSink "reuse-phase-prop" (do
+    let n ← forAll! (Gen.nat 0 100)
+    assertProp! (n ≤ 100)
+  ) (some { onCase := fun c => reuseCases.modify (·.push c) })
+    { settings with maxExamples := 5, database := some reuseDb, databaseKey := some "reuse-phase-key" }
+  require reuseAgain.isSuccess reuseAgain.render
+  let rcs ← reuseCases.get
+  require (rcs.any (·.howGenerated == "reuse") && rcs.any (·.howGenerated == "generate"))
+    s!"Expected both 'reuse' and 'generate' phases in OpenPBTStats, got: {reprStr (rcs.map (·.howGenerated))}"
+
   -- Replay of failing property containing label/feature must also succeed cleanly.
   let replayedShrink ← replay multiRep.failures[0]!.blob shrinkProp settings
   require (replayedShrink.status == .failed) s!"Replay with label/feature failed: {reprStr replayedShrink}"
-  IO.println "ok: observability/shrink-phase isolation (single & multi-failure) and replay with native events"
+  IO.println "ok: observability/shrink-phase isolation (single, multi, early-exhaust), reuse phase, and replay"
 
   -- 9. `Report.diff` (text + JSON) and `HEGEL_FILTER` (`filterTests`, `runTestsWithFilter`).
   let baseDiffRep ← check "diff-baseline" (do

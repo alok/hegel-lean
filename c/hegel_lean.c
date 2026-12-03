@@ -29,6 +29,8 @@ typedef struct family_state {
 } family_state;
 typedef struct output_state {
     atomic_uint refs;
+    atomic_uint phase;
+    atomic_bool suppress_verbose;
     pthread_mutex_t lock;
     char *data;
     size_t len;
@@ -144,9 +146,33 @@ lean_object *hegel_lean_unit_ok(void) { return unit_ok(); }
     if (memchr(lean_string_cstr(str), 0, lean_string_size(str) - 1)) \
         return error_value(HEGEL_E_INVALID_ARG, "Embedded NUL in C-string argument " #str); \
 } while (0)
+void hegel_lean_set_suppress_verbose(session *s, bool suppress) {
+    if (s->output)
+        atomic_store_explicit(&s->output->suppress_verbose, suppress, memory_order_release);
+}
 static void silent_output(void *data, const char *line, size_t len) {
     output_state *output = data;
     if (!output) return;
+    bool is_verbose_only = false;
+    if (len >= 16 && memcmp(line, "Starting phase: ", 16) == 0) {
+        const char *p = line + 16;
+        size_t plen = len - 16;
+        uint32_t code = 0;
+        if (plen == 8 && memcmp(p, "Explicit", 8) == 0) code = 1;
+        else if (plen == 5 && memcmp(p, "Reuse", 5) == 0) code = 2;
+        else if (plen == 8 && memcmp(p, "Generate", 8) == 0) code = 3;
+        else if (plen == 6 && memcmp(p, "Target", 6) == 0) code = 4;
+        else if (plen == 6 && memcmp(p, "Shrink", 6) == 0) code = 5;
+        if (code != 0)
+            atomic_store_explicit(&output->phase, code, memory_order_release);
+        is_verbose_only = true;
+    } else if ((len >= 14 && memcmp(line, "Ending phase: ", 14) == 0) ||
+               (len == 17 && memcmp(line, "Running test case", 17) == 0)) {
+        is_verbose_only = true;
+    }
+    if (is_verbose_only &&
+        atomic_load_explicit(&output->suppress_verbose, memory_order_acquire))
+        return;
     pthread_mutex_lock(&output->lock);
     char *buffer = realloc(output->data, output->len + len + 2);
     if (!buffer) lean_internal_panic_out_of_memory();
@@ -166,7 +192,10 @@ LEAN_EXPORT lean_obj_res lean_hegel_open(uint64_t cases, uint64_t seed, uint8_t 
     atomic_init(&s->owner_state, 1);
     s->output = calloc(1, sizeof(output_state));
     if (!s->output) lean_internal_panic_out_of_memory();
-    atomic_init(&s->output->refs, 1); pthread_mutex_init(&s->output->lock, NULL);
+    atomic_init(&s->output->refs, 1);
+    atomic_init(&s->output->phase, 0);
+    atomic_init(&s->output->suppress_verbose, false);
+    pthread_mutex_init(&s->output->lock, NULL);
     hegel_result_t rc;
 #define SET(expr) do { rc = (expr); if (rc != HEGEL_OK) goto fail; } while (0)
     SET(hegel_settings_new(s->ctx, &s->settings));
@@ -486,4 +515,9 @@ LEAN_EXPORT lean_obj_res lean_hegel_output(b_lean_obj_arg handle) {
     lean_object *out = lean_mk_string_from_bytes(s->output->data ? s->output->data : "", s->output->len);
     pthread_mutex_unlock(&s->output->lock);
     return lean_io_result_mk_ok(out);
+}
+LEAN_EXPORT lean_obj_res lean_hegel_phase(b_lean_obj_arg handle) {
+    SESSION();
+    uint32_t p = s->output ? atomic_load_explicit(&s->output->phase, memory_order_acquire) : 0;
+    return lean_io_result_mk_ok(lean_box_uint32(p));
 }

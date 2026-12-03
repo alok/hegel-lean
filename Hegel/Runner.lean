@@ -611,7 +611,15 @@ def checkWithSink (name : String) (property : Property Unit)
       let mut obsLines : Array String := #[]
       let mut sinkWarnings : Array HealthWarning := #[]
       while ← engineIO (Internal.next session) do
-        let caseHowGenerated := if inShrink then "shrink" else baseHowGenerated
+        let enginePhase ← engineIO (Internal.phase session)
+        let caseInShrink := if enginePhase != 0 then enginePhase == 5 else inShrink
+        let caseHowGenerated := match enginePhase with
+          | 1 => "explicit"
+          | 2 => "reuse"
+          | 3 => "generate"
+          | 4 => "target"
+          | 5 => "shrink"
+          | _ => if inShrink then "shrink" else baseHowGenerated
         let startedNanos ← if traceObservations then IO.monoNanosNow else pure 0
         let result ← execute session property settings traceObservations
         let elapsedNanos ← if traceObservations then pure ((← IO.monoNanosNow) - startedNanos) else pure 0
@@ -619,7 +627,7 @@ def checkWithSink (name : String) (property : Property Unit)
         match result.status with
         | .passed =>
           stats := { stats with valid := stats.valid + 1 }
-          if !inShrink then
+          if !caseInShrink then
             genValid := genValid + 1
             -- Deduplicate labels per passing generation-phase case so label shares remain in [0%, 100%].
             let mut seenLabels : Array String := #[]

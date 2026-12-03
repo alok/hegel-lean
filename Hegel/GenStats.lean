@@ -190,6 +190,170 @@ def Report.toJson (r : Report) : Lean.Json :=
     ("samples", Lean.Json.arr (r.samples.map Lean.Json.str))
   ]
 
+/-- Per-category frequency comparison between a baseline and candidate `GenStats.Report`. -/
+structure CategoryDelta where
+  name : String
+  baselineCount : Nat
+  candidateCount : Nat
+  baselinePctTenths : Nat
+  candidatePctTenths : Nat
+  deltaPctTenths : Int
+  deriving Repr, BEq, Inhabited
+
+/-- Structured comparison between two `GenStats.Report` runs (e.g., before and after tuning).
+All percentages use deterministic tenths-of-a-percent (`Nat`/`Int`) arithmetic. -/
+structure ReportDiff where
+  baselineLabel : String
+  candidateLabel : String
+  drawsDelta : Int
+  succeededDelta : Int
+  discardedDelta : Int
+  outOfFuelDelta : Int
+  baselineDiscardPctTenths : Nat
+  candidateDiscardPctTenths : Nat
+  discardPctTenthsDelta : Int
+  uniqueDelta : Option Int := none
+  baselineUniquePctTenths : Option Nat := none
+  candidateUniquePctTenths : Option Nat := none
+  uniquePctTenthsDelta : Option Int := none
+  choicesP50Delta : Option Int := none
+  choicesP90Delta : Option Int := none
+  choicesMaxDelta : Option Int := none
+  sizesP50Delta : Option Int := none
+  sizesP90Delta : Option Int := none
+  sizesMaxDelta : Option Int := none
+  categoryDeltas : Array CategoryDelta := #[]
+  deriving Repr, BEq, Inhabited
+
+private def pctTenths (k n : Nat) : Nat :=
+  if n == 0 then 0 else (k * 1000 + n / 2) / n
+
+private def formatTenths (t : Nat) : String :=
+  s!"{t / 10}.{t % 10}%"
+
+private def formatSignedTenths (d : Int) : String :=
+  let sign := if d < 0 then "-" else "+"
+  let a := d.natAbs
+  s!"{sign}{a / 10}.{a % 10}%"
+
+private def formatSignedInt (d : Int) : String :=
+  if d < 0 then toString d else s!"+{d}"
+
+private def optIntDelta (a b : Option Nat) : Option Int :=
+  match a, b with
+  | some x, some y => some ((y : Int) - (x : Int))
+  | _, _ => none
+
+/-- Compare a baseline `GenStats.Report` against a candidate (e.g., tuned or evolved) run. -/
+def Report.diff (baseline candidate : Report) : ReportDiff := Id.run do
+  let baseDiscPct := pctTenths baseline.discarded baseline.draws
+  let candDiscPct := pctTenths candidate.discarded candidate.draws
+  let baseUniqPct := baseline.uniqueCount.map (pctTenths · baseline.succeeded)
+  let candUniqPct := candidate.uniqueCount.map (pctTenths · candidate.succeeded)
+  let mut catNames : Array String := #[]
+  for (k, _) in baseline.categories do
+    if !catNames.contains k then catNames := catNames.push k
+  for (k, _) in candidate.categories do
+    if !catNames.contains k then catNames := catNames.push k
+  let sortedCats := catNames.qsort (· < ·)
+  let catDeltas := sortedCats.map fun name =>
+    let bc := (baseline.categories.find? (·.1 == name)).map (·.2) |>.getD 0
+    let cc := (candidate.categories.find? (·.1 == name)).map (·.2) |>.getD 0
+    let bp := pctTenths bc baseline.succeeded
+    let cp := pctTenths cc candidate.succeeded
+    { name, baselineCount := bc, candidateCount := cc
+      baselinePctTenths := bp, candidatePctTenths := cp
+      deltaPctTenths := (cp : Int) - (bp : Int) : CategoryDelta }
+  return {
+    baselineLabel := baseline.label
+    candidateLabel := candidate.label
+    drawsDelta := (candidate.draws : Int) - (baseline.draws : Int)
+    succeededDelta := (candidate.succeeded : Int) - (baseline.succeeded : Int)
+    discardedDelta := (candidate.discarded : Int) - (baseline.discarded : Int)
+    outOfFuelDelta := (candidate.outOfFuel : Int) - (baseline.outOfFuel : Int)
+    baselineDiscardPctTenths := baseDiscPct
+    candidateDiscardPctTenths := candDiscPct
+    discardPctTenthsDelta := (candDiscPct : Int) - (baseDiscPct : Int)
+    uniqueDelta := optIntDelta baseline.uniqueCount candidate.uniqueCount
+    baselineUniquePctTenths := baseUniqPct
+    candidateUniquePctTenths := candUniqPct
+    uniquePctTenthsDelta := optIntDelta baseUniqPct candUniqPct
+    choicesP50Delta := optIntDelta (baseline.choices.map (·.p50)) (candidate.choices.map (·.p50))
+    choicesP90Delta := optIntDelta (baseline.choices.map (·.p90)) (candidate.choices.map (·.p90))
+    choicesMaxDelta := optIntDelta (baseline.choices.map (·.max)) (candidate.choices.map (·.max))
+    sizesP50Delta := optIntDelta (baseline.sizes.map (·.p50)) (candidate.sizes.map (·.p50))
+    sizesP90Delta := optIntDelta (baseline.sizes.map (·.p90)) (candidate.sizes.map (·.p90))
+    sizesMaxDelta := optIntDelta (baseline.sizes.map (·.max)) (candidate.sizes.map (·.max))
+    categoryDeltas := catDeltas }
+
+/-- Render a deterministic human- and agent-readable comparison summary. -/
+def ReportDiff.render (d : ReportDiff) : String := Id.run do
+  let mut lines : Array String := #[s!"#genstats diff: {d.baselineLabel} -> {d.candidateLabel}"]
+  lines := lines.push s!"  outcomes:  ok {formatSignedInt d.succeededDelta}, discarded {formatSignedInt d.discardedDelta} ({formatTenths d.baselineDiscardPctTenths} -> {formatTenths d.candidateDiscardPctTenths}, {formatSignedTenths d.discardPctTenthsDelta}), out-of-fuel {formatSignedInt d.outOfFuelDelta}"
+  if let some du := d.uniqueDelta then
+    let pctPart := match d.baselineUniquePctTenths, d.candidateUniquePctTenths, d.uniquePctTenthsDelta with
+      | some bp, some cp, some dp => s!" ({formatTenths bp} -> {formatTenths cp}, {formatSignedTenths dp})"
+      | _, _, _ => ""
+    lines := lines.push s!"  diversity: {formatSignedInt du} unique{pctPart}"
+  if let (some d50, some d90, some dmax) := (d.choicesP50Delta, d.choicesP90Delta, d.choicesMaxDelta) then
+    lines := lines.push s!"  choices:   p50 {formatSignedInt d50}, p90 {formatSignedInt d90}, max {formatSignedInt dmax}"
+  if let (some d50, some d90, some dmax) := (d.sizesP50Delta, d.sizesP90Delta, d.sizesMaxDelta) then
+    lines := lines.push s!"  size:      p50 {formatSignedInt d50}, p90 {formatSignedInt d90}, max {formatSignedInt dmax}"
+  if !d.categoryDeltas.isEmpty then
+    lines := lines.push "  categories:"
+    for c in d.categoryDeltas do
+      lines := lines.push s!"    {c.name}: {formatTenths c.baselinePctTenths} -> {formatTenths c.candidatePctTenths} ({formatSignedTenths c.deltaPctTenths}, {c.baselineCount} -> {c.candidateCount})"
+  return String.intercalate "\n" lines.toList
+
+private def optIntToJson : Option Int → Lean.Json
+  | some n => Lean.Json.num n
+  | none => Lean.Json.null
+
+private def optTenthsToJson : Option Nat → Lean.Json
+  | some t => Lean.Json.str (formatTenths t)
+  | none => Lean.Json.null
+
+private def optSignedTenthsToJson : Option Int → Lean.Json
+  | some t => Lean.Json.str (formatSignedTenths t)
+  | none => Lean.Json.null
+
+/-- Machine-readable JSON encoding of a `GenStats.ReportDiff`. -/
+def ReportDiff.toJson (d : ReportDiff) : Lean.Json :=
+  Lean.Json.mkObj [
+    ("baseline_label", Lean.Json.str d.baselineLabel),
+    ("candidate_label", Lean.Json.str d.candidateLabel),
+    ("draws_delta", Lean.Json.num d.drawsDelta),
+    ("succeeded_delta", Lean.Json.num d.succeededDelta),
+    ("discarded_delta", Lean.Json.num d.discardedDelta),
+    ("out_of_fuel_delta", Lean.Json.num d.outOfFuelDelta),
+    ("baseline_discard_percent", Lean.Json.str (formatTenths d.baselineDiscardPctTenths)),
+    ("candidate_discard_percent", Lean.Json.str (formatTenths d.candidateDiscardPctTenths)),
+    ("discard_percent_delta", Lean.Json.str (formatSignedTenths d.discardPctTenthsDelta)),
+    ("unique_delta", optIntToJson d.uniqueDelta),
+    ("baseline_unique_percent", optTenthsToJson d.baselineUniquePctTenths),
+    ("candidate_unique_percent", optTenthsToJson d.candidateUniquePctTenths),
+    ("unique_percent_delta", optSignedTenthsToJson d.uniquePctTenthsDelta),
+    ("choices_delta", Lean.Json.mkObj [
+      ("p50", optIntToJson d.choicesP50Delta),
+      ("p90", optIntToJson d.choicesP90Delta),
+      ("max", optIntToJson d.choicesMaxDelta)
+    ]),
+    ("sizes_delta", Lean.Json.mkObj [
+      ("p50", optIntToJson d.sizesP50Delta),
+      ("p90", optIntToJson d.sizesP90Delta),
+      ("max", optIntToJson d.sizesMaxDelta)
+    ]),
+    ("categories", Lean.Json.arr (d.categoryDeltas.map fun c =>
+      Lean.Json.mkObj [
+        ("name", Lean.Json.str c.name),
+        ("baseline_count", Lean.Json.num c.baselineCount),
+        ("candidate_count", Lean.Json.num c.candidateCount),
+        ("baseline_percent", Lean.Json.str (formatTenths c.baselinePctTenths)),
+        ("candidate_percent", Lean.Json.str (formatTenths c.candidatePctTenths)),
+        ("delta_percent", Lean.Json.str (formatSignedTenths c.deltaPctTenths))
+      ]))
+  ]
+
 /-- Run `cfg.draws` independent seeded draws of a pure `Model.StatGen α`. -/
 def runStatGen (g : Model.StatGen α) (label : String) (cfg : Config := {})
     (size? : Option (α → Nat) := none)
@@ -294,8 +458,8 @@ private def getCtorShapes? (α : Expr) : MetaM (Option (Name × Array CtorShape)
   if params.size != iv.numParams then return none
   let mut shapes := #[]
   for c in iv.ctors do
-    -- Skip types with private constructors from imported modules that cannot be pattern-matched.
-    if isPrivateName c && (env.getModuleIdxFor? c).isSome then
+    -- Skip types with private constructors that cannot be pattern-matched via `_root_` names.
+    if isPrivateName c then
       return none
     let some (.ctorInfo ci) := env.find? c | return none
     let mut ty := ci.type.instantiateLevelParams ci.levelParams lvls

@@ -391,6 +391,31 @@ info: #genstats genAdder (5 draws)
 #guard_msgs in
 #genstats (draws := 5) (seed := 0) genAdder
 
+/-- Type with a `private` constructor in the same module must work cleanly under `#genstats`. -/
+structure LocalOpaque where
+  private mk ::
+  value : Nat
+  deriving Repr
+
+private def genLocalOpaque [MonadChoice m] : m LocalOpaque := do
+  let n ← MonadChoice.chooseNat 0 3 (Nat.zero_le 3)
+  return ⟨n.val⟩
+
+/--
+info: #genstats genLocalOpaque (5 draws)
+  outcomes: 5 ok (100.0%), 0 discarded, 0 out-of-fuel
+  diversity: 4 unique (80.0%)
+  choices:   min=1  p25=1  p50=1  p75=1  p90=1  max=1  mean=1.0
+  most common:
+     40.0% (2)  { value := 1 }
+  samples:
+    { value := 1 }
+    { value := 2 }
+    { value := 0 }
+-/
+#guard_msgs in
+#genstats (draws := 5) (seed := 0) genLocalOpaque
+
 local elab "twice_genstats_test" : command => do
   Lean.Elab.Command.elabCommand (← `(#genstats (draws := 4) (seed := 0) chooseBool))
   Lean.Elab.Command.elabCommand (← `(#genstats (draws := 4) (seed := 0) chooseBool))
@@ -574,7 +599,25 @@ def run : IO Unit := do
   let nativeJson ← IO.ofExcept (Lean.Json.parse nativeStats.toJson.compress)
   require ((nativeJson.getObjValAs? String "label").toOption == some "native genBST")
     "nativeStats JSON mismatch"
-  IO.println "ok: model/GenStats pure and native summaries and JSON export"
+
+  -- Verify `GenStats.Report.diff` (text + JSON) comparing biased vs balanced BST generators.
+  let leafBiased := GenStats.runStatGen (genBST (Tuning.ofWeights #[10, 1]) 4 0 20) "leaf-biased"
+    { draws := 120, seed := 7 } (size? := some BST.nodes) (repr? := some GenStats.reprLine)
+    (ctor? := some fun t => match t with | .leaf => "leaf" | .node .. => "node")
+  let nodeBiased := GenStats.runStatGen (genBST (Tuning.ofWeights #[1, 10]) 4 0 20) "node-biased"
+    { draws := 120, seed := 7 } (size? := some BST.nodes) (repr? := some GenStats.reprLine)
+    (ctor? := some fun t => match t with | .leaf => "leaf" | .node .. => "node")
+  let gsDiff := GenStats.Report.diff leafBiased nodeBiased
+  require ((gsDiff.sizesP50Delta.getD 0) > 0 && (gsDiff.uniqueDelta.getD 0) > 0)
+    s!"Expected positive size and diversity deltas in GenStats.Report.diff:\n{gsDiff.render}"
+  let some nodeCatDelta := gsDiff.categoryDeltas.find? (·.name == "node")
+    | throw (IO.userError "Missing 'node' category delta in GenStats.Report.diff")
+  require (nodeCatDelta.deltaPctTenths > 300)
+    s!"Expected >30% increase in 'node' head constructor, got {reprStr nodeCatDelta}"
+  let gsDiffJson ← IO.ofExcept (Lean.Json.parse gsDiff.toJson.compress)
+  require ((gsDiffJson.getObjValAs? String "candidate_label").toOption == some "node-biased")
+    s!"GenStats.ReportDiff JSON mismatch: {gsDiffJson.compress}"
+  IO.println "ok: model/GenStats pure, native, diff (text + JSON), and JSON export"
 
   -- F. `Tuning` JSON round-trip and runtime `hillClimbTuning`.
   let sched : Tuning := { schedules := #[(10, 0), (1, 0)] }

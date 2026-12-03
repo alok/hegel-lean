@@ -37,6 +37,13 @@ private def decideOrThrow (p : Expr) (role : String) : MetaM Expr := do
 private def whnfRNoZeta (e : Expr) : MetaM Expr :=
   withConfig (fun cfg => { cfg with zeta := false, zetaDelta := false }) (whnfR e)
 
+private partial def stripParamAnnotations (e : Expr) : Expr :=
+  let e := e.consumeMData
+  if e.isOptParam || e.isAutoParam then
+    stripParamAnnotations e.appFn!.appArg!
+  else
+    e
+
 /-- Build a `Property Unit` checking the proposition `type`. -/
 partial def build (type : Expr) (source size : Expr) : MetaM Expr := do
   let type ← whnfRNoZeta type
@@ -46,6 +53,7 @@ partial def build (type : Expr) (source size : Expr) : MetaM Expr := do
       let rest ← build (body.instantiate1 x) source size
       mkLetFVars #[x] rest
   | .forallE name dom body info =>
+    let dom := stripParamAnnotations dom
     if info.isInstImplicit then
       let inst ← try synthInstance dom
         catch _ => throwError "spec_check%: cannot synthesize instance binder{indentExpr dom}"
@@ -87,8 +95,61 @@ private def lamPrefixToForall : Nat → Expr → Expr
   | n + 1, .lam name dom body info => .forallE name dom (lamPrefixToForall n body) info
   | _, e => e
 
+private partial def stripAllParamAnnotations : Expr → Expr
+  | .forallE name dom body info =>
+    .forallE name (stripParamAnnotations dom) (stripAllParamAnnotations body) info
+  | .letE name ty val body nondep =>
+    .letE name ty val (stripAllParamAnnotations body) nondep
+  | e => e
+
+private partial def hasParamAnnotation : Expr → Bool
+  | .forallE _ dom body _ =>
+    let d := dom.consumeMData
+    d.isOptParam || d.isAutoParam || hasParamAnnotation body
+  | .letE _ _ _ body _ => hasParamAnnotation body
+  | _ => false
+
+private partial def unwrapParens (stx : Syntax) : Syntax :=
+  match stx with
+  | `(($inner)) => unwrapParens inner
+  | _ => stx
+
+private def elabWithStrippedParamAnnotations? (stx : Syntax) : TermElabM (Option Expr) := do
+  let inner := unwrapParens stx
+  let (fnStx, args?) : Syntax × Option (Array Syntax) :=
+    if inner.isIdent then (inner, none)
+    else match inner with
+      | `($fn:ident $args*) => (fn, some args)
+      | _ => (inner, none)
+  unless fnStx.isIdent do return none
+  let some name ← (try some <$> realizeGlobalConstNoOverloadWithInfo fnStx catch _ => pure none)
+    | return none
+  let info ← getConstInfo name
+  unless hasParamAnnotation info.type do return none
+  let us ← info.levelParams.mapM fun _ => mkFreshLevelMVar
+  let ty := stripAllParamAnnotations (info.type.instantiateLevelParams info.levelParams us)
+  let freshName ← mkFreshUserName `_specCheckFn
+  withLocalDeclD freshName ty fun fvar => do
+    let fnId := mkIdentFrom fnStx freshName
+    let termStx : Term ← match args? with
+      | none => pure fnId
+      | some args =>
+        let appArgs : Array Term := args.map (⟨·⟩)
+        `($fnId $appArgs*)
+    let e ← elabTerm termStx none
+    synthesizeSyntheticMVarsNoPostponing
+    let type ← instantiateMVars (← inferType e)
+    if type.containsFVar fvar.fvarId! then return none
+    if type.hasMVar then
+      let abstracted ← abstractMVars type
+      unless abstracted.paramNames.isEmpty do
+        throwError "spec_check%: `{stx}` has unresolved universe parameters; instantiate its type arguments"
+      return some (lamPrefixToForall abstracted.mvars.size abstracted.expr)
+    return some type
+
 /-- The statement to check: a constant's declared type, keeping its implicit binders, or the
-type of an arbitrary term (abstracting any implicit argument metavariables into binders). -/
+type of an arbitrary term (abstracting any implicit argument metavariables into binders and
+preserving `optParam`/`autoParam` binders rather than collapsing them to their defaults). -/
 def statement (stx : Syntax) : TermElabM Expr := do
   if stx.isIdent then
     if let some name ← (try some <$> realizeGlobalConstNoOverloadWithInfo stx catch _ => pure none) then
@@ -97,6 +158,8 @@ def statement (stx : Syntax) : TermElabM Expr := do
         throwError "spec_check%: `{name}` is universe polymorphic; instantiate it, \
           e.g. `spec_check% ({name} (α := Nat))`"
       return info.type
+  if let some stripped ← elabWithStrippedParamAnnotations? stx then
+    return stripped
   let e ← elabTerm stx none
   synthesizeSyntheticMVarsNoPostponing
   let type ← instantiateMVars (← inferType e)

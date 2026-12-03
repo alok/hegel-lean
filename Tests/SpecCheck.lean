@@ -67,6 +67,21 @@ axiom depDataAfterProp (n : Nat) (h : 0 < n) (k : {x : Nat // x ≤ (⟨0, h⟩ 
 /-- Dependent `let` binding whose local name appears in a dependent `Fin` type. -/
 theorem depLetSpec (n : Nat) : let m := n + 1; (⟨n, Nat.lt_succ_self n⟩ : Fin m).val = n := rfl
 
+/-- `optParam` data binder: still generated across `Nat`, not fixed to the default `0`. -/
+axiom optTrueSpec (n : Nat := 0) : n + 0 = n
+axiom optFalseSpec (n : Nat := 0) : n < 3
+
+/-- Dependent `autoParam` hypothesis: treated as a dependent precondition via `dite`. -/
+theorem autoDepHypSpec (n : Nat) (h : 0 < n := by omega) : (⟨0, h⟩ : Fin n).val = 0 := rfl
+axiom falseAutoDepHypSpec (n : Nat) (h : 0 < n := by omega) : (⟨0, h⟩ : Fin n).val = 1
+
+/-- Combined `optParam` data binder and `autoParam` precondition. -/
+axiom optAndAutoSpec (n : Nat := 1) (h : 0 < n := by omega) : n ≥ 1
+
+/-- Polymorphic statements with `optParam` and `autoParam` after `{α : Type}`. -/
+axiom optPolySpec {α : Type u} (n : Nat := 0) : n < 3
+axiom autoPolySpec {α : Type} (n : Nat) (h : 0 < n := by omega) : (⟨0, h⟩ : Fin n).val = 1
+
 /-- Verify `spec_check%` genuinely preserves `.letE` bindings rather than zeta-duplicating them. -/
 axiom letPreservedSpec (n : Nat) : let m := n * n + 1; m + m = 2 * m
 
@@ -166,6 +181,17 @@ def run : IO Unit := do
   let _ ← passes "implicit dependent Prop hypothesis" (spec_check% (implicitDepHyp))
   let _ ← passes "dependent data binder after Prop hypothesis" (spec_check% (size := 8) depDataAfterProp)
   refutes "false universe-poly implicit binders" (spec_check% (size := 8) (falseRevAppend (α := Nat))) #["[0]", "[1]"]
+  let _ ← passes "optParam true binder" (spec_check% optTrueSpec)
+  refutes "optParam false binder generates beyond default" (spec_check% optFalseSpec) #["3"]
+  refutes "parenthesized optParam false binder" (spec_check% (optFalseSpec)) #["3"]
+  let _ ← passes "explicitly supplied optParam argument" (spec_check% (optFalseSpec 2))
+  refutes "polymorphic optParam after (α := Nat)" (spec_check% (optPolySpec (α := Nat))) #["3"]
+  let autoPass ← passes "autoParam dependent hypothesis" (spec_check% autoDepHypSpec)
+  require (autoPass.stats.valid > 0) "autoParam dependent hypothesis produced no valid examples"
+  let _ ← passes "parenthesized autoParam dependent hypothesis" (spec_check% (autoDepHypSpec))
+  refutes "false autoParam dependent hypothesis" (spec_check% falseAutoDepHypSpec) #["1"]
+  refutes "polymorphic autoParam after (α := Nat)" (spec_check% (autoPolySpec (α := Nat))) #["1"]
+  let _ ← passes "combined optParam and autoParam" (spec_check% optAndAutoSpec)
   let vacuous ← check "vacuous hypothesis" (spec_check% vacuousSpec) settings
   require (vacuous.outcome == .error) s!"Vacuous hypothesis must not pass: {vacuous.render}"
   IO.println "ok: spec_check% vacuous hypothesis rejected (never passes)"

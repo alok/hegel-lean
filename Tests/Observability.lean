@@ -488,6 +488,72 @@ def run : IO Unit := do
   require (replayedShrink.status == .failed) s!"Replay with label/feature failed: {reprStr replayedShrink}"
   IO.println "ok: observability/shrink-phase isolation (single & multi-failure) and replay with native events"
 
+  -- 9. `Report.diff` (text + JSON) and `HEGEL_FILTER` (`filterTests`, `runTestsWithFilter`).
+  let baseDiffRep ← check "diff-baseline" (do
+    let n ← forAll! (Gen.nat 0 10)
+    classify (n >= 8) "high"
+    cover (n >= 15) "very-high" 10.0
+    featureNat "x" n
+  ) { settings with maxExamples := 40 }
+  let candDiffRep ← check "diff-candidate" (do
+    let n ← forAll! (Gen.nat 10 30)
+    classify (n >= 8) "high"
+    cover (n >= 15) "very-high" 10.0
+    featureNat "x" n
+  ) { settings with maxExamples := 40 }
+  let rdiff := Report.diff baseDiffRep candDiffRep
+  let some covDelta := rdiff.coverDeltas.find? (·.name == "very-high")
+    | throw (IO.userError "Report.diff missing 'very-high' cover delta")
+  require (covDelta.baselineSatisfied == some false && covDelta.candidateSatisfied == some true &&
+    covDelta.deltaPercent > 50.0)
+    s!"Unexpected cover delta: {reprStr covDelta}"
+  let some featDelta := rdiff.featureDeltas.find? (·.name == "x")
+    | throw (IO.userError "Report.diff missing 'x' feature delta")
+  require ((featDelta.deltaMean.getD 0.0) > 10.0 && (featDelta.deltaP50.getD 0.0) > 10.0)
+    s!"Unexpected feature delta: {reprStr featDelta}"
+  require (!rdiff.resolvedHealthWarnings.isEmpty && rdiff.newHealthWarnings.isEmpty)
+    s!"Expected resolved uncovered warning in Report.diff: {rdiff.render}"
+  let rdiffText := rdiff.render
+  require (rdiffText.contains "[fixed] very-high" && rdiffText.contains "Feature deltas:")
+    s!"Unexpected ReportDiff.render:\n{rdiffText}"
+  let rdiffJson ← IO.ofExcept (Lean.Json.parse rdiff.toJson.compress)
+  require ((rdiffJson.getObjValAs? String "baseline_outcome").toOption == some "passed" &&
+    (rdiffJson.getObjValAs? String "candidate_outcome").toOption == some "passed")
+    s!"ReportDiff JSON outcome mismatch: {rdiffJson.compress}"
+
+  -- Failure origin diffing: new, resolved, and persisting failure origins.
+  let failBase ← check "fail-base" (do
+    let b ← forAll! Gen.bool
+    if b then withSignature "bug/old" do assert! false because "old"
+    else withSignature "bug/shared" do assert! false because "shared"
+  ) { settings with maxExamples := 40, reportMultipleFailures := true }
+  let failCand ← check "fail-cand" (do
+    let b ← forAll! Gen.bool
+    if b then withSignature "bug/new" do assert! false because "new"
+    else withSignature "bug/shared" do assert! false because "shared"
+  ) { settings with maxExamples := 40, reportMultipleFailures := true }
+  let failDiff := Report.diff failBase failCand
+  require (failDiff.newFailureOrigins == #["bug/new"] &&
+    failDiff.resolvedFailureOrigins == #["bug/old"] &&
+    failDiff.persistingFailureOrigins == #["bug/shared"])
+    s!"Unexpected failure origin diff: {reprStr failDiff}"
+
+  -- `HEGEL_FILTER`: matching, comma-separated, skipping unmatched failing tests, and 0-match rejection.
+  let suite : Array Test := #[
+    { name := "suite/alpha", property := pure (), settings := { settings with maxExamples := 5 } },
+    { name := "suite/beta", property := pure (), settings := { settings with maxExamples := 5 } },
+    { name := "suite/failing", property := assert! false because "deliberate", settings := { settings with maxExamples := 5 } }
+  ]
+  require ((filterTests none suite).size == 3 && (filterTests (some " , ") suite).size == 3)
+    "Empty HEGEL_FILTER should select all tests"
+  require ((filterTests (some "alpha, beta") suite).map (·.name) == #["suite/alpha", "suite/beta"])
+    "Comma-separated HEGEL_FILTER mismatch"
+  let filteredExit ← runTestsWithFilter (some "alpha, beta") suite
+  require (filteredExit == 0) s!"Filtered passing subset returned {filteredExit}"
+  let emptyMatchExit ← runTestsWithFilter (some "does-not-exist") suite
+  require (emptyMatchExit == 1) s!"Non-matching HEGEL_FILTER must return exit code 1, got {emptyMatchExit}"
+  IO.println "ok: observability/Report.diff (text + JSON) and HEGEL_FILTER"
+
   -- Verify NUL validation on new Settings paths.
   require (!({ observationsDir := some "a\x00b" } : Settings).validate.isOk) "NUL observationsDir"
   require (!({ reportJsonPath := some "a\x00b" } : Settings).validate.isOk) "NUL reportJsonPath"

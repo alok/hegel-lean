@@ -126,6 +126,250 @@ def Report.toJson (report : Report) : Lean.Json :=
     ("reproduction", reproJson)
   ]
 
+/-- Per-label share comparison between a baseline and candidate campaign `Report`. -/
+structure LabelDelta where
+  name : String
+  baselinePercent : Float
+  candidatePercent : Float
+  deltaPercent : Float
+  deriving Repr, BEq, Inhabited
+
+/-- Per-cover hit-rate and status comparison between a baseline and candidate campaign `Report`. -/
+structure CoverDelta where
+  name : String
+  baselinePercent : Float
+  candidatePercent : Float
+  deltaPercent : Float
+  baselineSatisfied : Option Bool
+  candidateSatisfied : Option Bool
+  deriving Repr, BEq, Inhabited
+
+/-- Per-feature quantile comparison between a baseline and candidate campaign `Report`. -/
+structure FeatureDelta where
+  name : String
+  baselineP50 : Option Float
+  candidateP50 : Option Float
+  deltaP50 : Option Float
+  baselineP90 : Option Float
+  candidateP90 : Option Float
+  deltaP90 : Option Float
+  baselineMean : Option Float
+  candidateMean : Option Float
+  deltaMean : Option Float
+  deriving Repr, BEq, Inhabited
+
+/-- Structured comparison between two campaign `Report`s (e.g., baseline vs tuned/evolved run). -/
+structure ReportDiff where
+  baselineName : String
+  candidateName : String
+  baselineOutcome : Outcome
+  candidateOutcome : Outcome
+  evaluationsDelta : Int
+  validDelta : Int
+  invalidDelta : Int
+  overrunsDelta : Int
+  newFailureOrigins : Array String := #[]
+  resolvedFailureOrigins : Array String := #[]
+  persistingFailureOrigins : Array String := #[]
+  labelDeltas : Array LabelDelta := #[]
+  coverDeltas : Array CoverDelta := #[]
+  featureDeltas : Array FeatureDelta := #[]
+  newHealthWarnings : Array HealthWarning := #[]
+  resolvedHealthWarnings : Array HealthWarning := #[]
+  deriving Repr, Inhabited
+
+private def outcomeName : Outcome → String
+  | .passed => "passed"
+  | .failed => "failed"
+  | .error => "error"
+  | .nondeterministic => "nondeterministic"
+
+private def formatSignedFloat1 (x : Float) : String :=
+  if x.isNaN || x.isInf then Telemetry.formatFloat1 x
+  else if x < 0.0 then Telemetry.formatFloat1 x
+  else "+" ++ Telemetry.formatFloat1 x
+
+private def formatSignedInt (d : Int) : String :=
+  if d < 0 then toString d else s!"+{d}"
+
+private def optFloatDelta (a b : Option Float) : Option Float :=
+  match a, b with
+  | some x, some y => some (y - x)
+  | _, _ => none
+
+private def optFloatToJson : Option Float → Lean.Json
+  | some x => Telemetry.floatToJson x
+  | none => Lean.Json.null
+
+private def optBoolToJson : Option Bool → Lean.Json
+  | some b => Lean.Json.bool b
+  | none => Lean.Json.null
+
+/-- Compare a baseline `Report` against a candidate `Report` to inspect outcome changes,
+new/resolved failure origins, coverage/label deltas, feature quantile shifts, and health warnings. -/
+def Report.diff (baseline candidate : Report) : ReportDiff := Id.run do
+  let mut baseOrigins : Array String := #[]
+  for f in baseline.failures do
+    if !baseOrigins.contains f.origin then baseOrigins := baseOrigins.push f.origin
+  let mut candOrigins : Array String := #[]
+  for f in candidate.failures do
+    if !candOrigins.contains f.origin then candOrigins := candOrigins.push f.origin
+  let newFailureOrigins := (candOrigins.filter (!baseOrigins.contains ·)).qsort (· < ·)
+  let resolvedFailureOrigins := (baseOrigins.filter (!candOrigins.contains ·)).qsort (· < ·)
+  let persistingFailureOrigins := (candOrigins.filter (baseOrigins.contains ·)).qsort (· < ·)
+
+  let mut labelNames : Array String := #[]
+  for l in baseline.labels do
+    if !labelNames.contains l.name then labelNames := labelNames.push l.name
+  for l in candidate.labels do
+    if !labelNames.contains l.name then labelNames := labelNames.push l.name
+  let labelDeltas := (labelNames.qsort (· < ·)).map fun name =>
+    let bp := (baseline.labels.find? (·.name == name)).map (·.percent) |>.getD 0.0
+    let cp := (candidate.labels.find? (·.name == name)).map (·.percent) |>.getD 0.0
+    { name, baselinePercent := bp, candidatePercent := cp, deltaPercent := cp - bp : LabelDelta }
+
+  let mut coverNames : Array String := #[]
+  for c in baseline.covers do
+    if !coverNames.contains c.name then coverNames := coverNames.push c.name
+  for c in candidate.covers do
+    if !coverNames.contains c.name then coverNames := coverNames.push c.name
+  let coverDeltas := (coverNames.qsort (· < ·)).map fun name =>
+    let bc? := baseline.covers.find? (·.name == name)
+    let cc? := candidate.covers.find? (·.name == name)
+    let bp := bc?.map (·.percent) |>.getD 0.0
+    let cp := cc?.map (·.percent) |>.getD 0.0
+    { name, baselinePercent := bp, candidatePercent := cp, deltaPercent := cp - bp
+      baselineSatisfied := bc?.map (·.satisfied)
+      candidateSatisfied := cc?.map (·.satisfied) : CoverDelta }
+
+  let mut featureNames : Array String := #[]
+  for f in baseline.features do
+    if !featureNames.contains f.name then featureNames := featureNames.push f.name
+  for f in candidate.features do
+    if !featureNames.contains f.name then featureNames := featureNames.push f.name
+  let featureDeltas := (featureNames.qsort (· < ·)).map fun name =>
+    let bf? := baseline.features.find? (·.name == name)
+    let cf? := candidate.features.find? (·.name == name)
+    let bp50 := bf?.map (·.p50)
+    let cp50 := cf?.map (·.p50)
+    let bp90 := bf?.map (·.p90)
+    let cp90 := cf?.map (·.p90)
+    let bmean := bf?.map (·.mean)
+    let cmean := cf?.map (·.mean)
+    { name
+      baselineP50 := bp50, candidateP50 := cp50, deltaP50 := optFloatDelta bp50 cp50
+      baselineP90 := bp90, candidateP90 := cp90, deltaP90 := optFloatDelta bp90 cp90
+      baselineMean := bmean, candidateMean := cmean, deltaMean := optFloatDelta bmean cmean : FeatureDelta }
+
+  let newHealthWarnings := candidate.healthWarnings.filter (!baseline.healthWarnings.contains ·)
+  let resolvedHealthWarnings := baseline.healthWarnings.filter (!candidate.healthWarnings.contains ·)
+
+  return {
+    baselineName := baseline.name
+    candidateName := candidate.name
+    baselineOutcome := baseline.outcome
+    candidateOutcome := candidate.outcome
+    evaluationsDelta := (candidate.evaluations : Int) - (baseline.evaluations : Int)
+    validDelta := (candidate.stats.valid : Int) - (baseline.stats.valid : Int)
+    invalidDelta := (candidate.stats.invalid : Int) - (baseline.stats.invalid : Int)
+    overrunsDelta := (candidate.stats.overruns : Int) - (baseline.stats.overruns : Int)
+    newFailureOrigins, resolvedFailureOrigins, persistingFailureOrigins
+    labelDeltas, coverDeltas, featureDeltas
+    newHealthWarnings, resolvedHealthWarnings }
+
+/-- Render a concise human- and agent-readable summary of a `ReportDiff`. -/
+def ReportDiff.render (d : ReportDiff) : String := Id.run do
+  let mut lines : Array String := #[
+    s!"DIFF {d.baselineName} -> {d.candidateName}: {outcomeName d.baselineOutcome} -> {outcomeName d.candidateOutcome}",
+    s!"  stats: evals {formatSignedInt d.evaluationsDelta}, valid {formatSignedInt d.validDelta}, invalid {formatSignedInt d.invalidDelta}, overruns {formatSignedInt d.overrunsDelta}"
+  ]
+  if !d.newFailureOrigins.isEmpty then
+    lines := lines.push ("  new failures: " ++ String.intercalate ", " d.newFailureOrigins.toList)
+  if !d.resolvedFailureOrigins.isEmpty then
+    lines := lines.push ("  resolved failures: " ++ String.intercalate ", " d.resolvedFailureOrigins.toList)
+  if !d.persistingFailureOrigins.isEmpty then
+    lines := lines.push ("  persisting failures: " ++ String.intercalate ", " d.persistingFailureOrigins.toList)
+  if !d.coverDeltas.isEmpty then
+    lines := lines.push "  Coverage deltas:"
+    for c in d.coverDeltas do
+      let tag := match c.baselineSatisfied, c.candidateSatisfied with
+        | some false, some true => "fixed"
+        | some true, some false => "REGRESSED"
+        | none, some true => "new ok"
+        | none, some false => "new LOW"
+        | some _, none => "removed"
+        | _, some true => "ok"
+        | _, _ => "LOW"
+      lines := lines.push s!"    [{tag}] {c.name}: {Telemetry.formatFloat1 c.baselinePercent}% -> {Telemetry.formatFloat1 c.candidatePercent}% ({formatSignedFloat1 c.deltaPercent}%)"
+  if !d.labelDeltas.isEmpty then
+    lines := lines.push "  Label deltas:"
+    for l in d.labelDeltas do
+      lines := lines.push s!"    {l.name}: {Telemetry.formatFloat1 l.baselinePercent}% -> {Telemetry.formatFloat1 l.candidatePercent}% ({formatSignedFloat1 l.deltaPercent}%)"
+  if !d.featureDeltas.isEmpty then
+    lines := lines.push "  Feature deltas:"
+    for f in d.featureDeltas do
+      let fmtOpt (o : Option Float) := match o with | some x => Telemetry.formatFloat1 x | none => "-"
+      let fmtSigned (o : Option Float) := match o with | some x => formatSignedFloat1 x | none => "-"
+      lines := lines.push s!"    {f.name}: p50 {fmtOpt f.baselineP50}->{fmtOpt f.candidateP50} ({fmtSigned f.deltaP50}), p90 {fmtOpt f.baselineP90}->{fmtOpt f.candidateP90} ({fmtSigned f.deltaP90}), mean {fmtOpt f.baselineMean}->{fmtOpt f.candidateMean} ({fmtSigned f.deltaMean})"
+  if !d.newHealthWarnings.isEmpty then
+    lines := lines.push "  New health warnings:"
+    for w in d.newHealthWarnings do
+      lines := lines.push s!"    [{Telemetry.healthWarningKindName w.kind}] {w.message}"
+  if !d.resolvedHealthWarnings.isEmpty then
+    lines := lines.push "  Resolved health warnings:"
+    for w in d.resolvedHealthWarnings do
+      lines := lines.push s!"    [{Telemetry.healthWarningKindName w.kind}] {w.message}"
+  return String.intercalate "\n" lines.toList
+
+/-- Machine-readable JSON encoding of a `ReportDiff` for automated agent loops. -/
+def ReportDiff.toJson (d : ReportDiff) : Lean.Json :=
+  Lean.Json.mkObj [
+    ("baseline_name", Lean.Json.str d.baselineName),
+    ("candidate_name", Lean.Json.str d.candidateName),
+    ("baseline_outcome", Lean.Json.str (outcomeName d.baselineOutcome)),
+    ("candidate_outcome", Lean.Json.str (outcomeName d.candidateOutcome)),
+    ("stats_delta", Lean.Json.mkObj [
+      ("evaluations", Lean.Json.num d.evaluationsDelta),
+      ("valid", Lean.Json.num d.validDelta),
+      ("invalid", Lean.Json.num d.invalidDelta),
+      ("overruns", Lean.Json.num d.overrunsDelta)
+    ]),
+    ("new_failure_origins", Lean.Json.arr (d.newFailureOrigins.map Lean.Json.str)),
+    ("resolved_failure_origins", Lean.Json.arr (d.resolvedFailureOrigins.map Lean.Json.str)),
+    ("persisting_failure_origins", Lean.Json.arr (d.persistingFailureOrigins.map Lean.Json.str)),
+    ("label_deltas", Lean.Json.arr (d.labelDeltas.map fun l =>
+      Lean.Json.mkObj [
+        ("name", Lean.Json.str l.name),
+        ("baseline_percent", Telemetry.floatToJson l.baselinePercent),
+        ("candidate_percent", Telemetry.floatToJson l.candidatePercent),
+        ("delta_percent", Telemetry.floatToJson l.deltaPercent)
+      ])),
+    ("cover_deltas", Lean.Json.arr (d.coverDeltas.map fun c =>
+      Lean.Json.mkObj [
+        ("name", Lean.Json.str c.name),
+        ("baseline_percent", Telemetry.floatToJson c.baselinePercent),
+        ("candidate_percent", Telemetry.floatToJson c.candidatePercent),
+        ("delta_percent", Telemetry.floatToJson c.deltaPercent),
+        ("baseline_satisfied", optBoolToJson c.baselineSatisfied),
+        ("candidate_satisfied", optBoolToJson c.candidateSatisfied)
+      ])),
+    ("feature_deltas", Lean.Json.arr (d.featureDeltas.map fun f =>
+      Lean.Json.mkObj [
+        ("name", Lean.Json.str f.name),
+        ("baseline_p50", optFloatToJson f.baselineP50),
+        ("candidate_p50", optFloatToJson f.candidateP50),
+        ("delta_p50", optFloatToJson f.deltaP50),
+        ("baseline_p90", optFloatToJson f.baselineP90),
+        ("candidate_p90", optFloatToJson f.candidateP90),
+        ("delta_p90", optFloatToJson f.deltaP90),
+        ("baseline_mean", optFloatToJson f.baselineMean),
+        ("candidate_mean", optFloatToJson f.candidateMean),
+        ("delta_mean", optFloatToJson f.deltaMean)
+      ])),
+    ("new_health_warnings", Lean.Json.arr (d.newHealthWarnings.map Telemetry.healthWarningToJson)),
+    ("resolved_health_warnings", Lean.Json.arr (d.resolvedHealthWarnings.map Telemetry.healthWarningToJson))
+  ]
+
 private def Report.renderBody (report : Report) (style : ReportStyle) : String := Id.run do
   let style := { style with color := false }
   let status := match report.outcome with
@@ -586,15 +830,43 @@ def runTests (tests : Array Test) : IO UInt32 := do
     passed := passed && report.isSuccess
   return if passed then 0 else 1
 
-/-- Run all named properties, applying `HEGEL_*` environment overrides to each test's settings. -/
-def runTestsWithEnv (tests : Array Test) : IO UInt32 := do
+/-- Parse a comma-separated `HEGEL_FILTER` string into non-empty trimmed substring patterns. -/
+def parseFilterPatterns (raw : String) : List String :=
+  (raw.splitOn ",").map (fun s => s.trimAscii.toString) |>.filter (!·.isEmpty)
+
+/-- Return true when `name` matches a `HEGEL_FILTER` string (or when the filter has no patterns). -/
+def matchesFilter (filter : String) (name : String) : Bool :=
+  let patterns := parseFilterPatterns filter
+  if patterns.isEmpty then true
+  else patterns.any fun pat => name.contains pat
+
+/-- Filter `tests` by an optional `HEGEL_FILTER` string. -/
+def filterTests (filter? : Option String) (tests : Array Test) : Array Test :=
+  match filter? with
+  | none => tests
+  | some raw => tests.filter fun t => matchesFilter raw t.name
+
+/-- Run named properties matching an optional `HEGEL_FILTER` string, applying `HEGEL_*`
+environment overrides. Fails with exit code 1 if a non-empty filter matches zero tests. -/
+def runTestsWithFilter (filter? : Option String) (tests : Array Test) : IO UInt32 := do
+  let hasActiveFilter := match filter? with
+    | some raw => !(parseFilterPatterns raw).isEmpty
+    | none => false
+  let selected := filterTests filter? tests
+  if hasActiveFilter && selected.isEmpty then
+    IO.eprintln s!"HEGEL_FILTER={(filter?.getD "").quote} matched 0 of {tests.size} tests"
+    return 1
   let mut passed := true
-  for test in tests do
+  for test in selected do
     let effective ← test.settings.applyEnv
     let report ← check test.name test.property effective
     IO.println report.render
     passed := passed && report.isSuccess
   return if passed then 0 else 1
+
+/-- Run all named properties, applying `HEGEL_FILTER` and `HEGEL_*` environment overrides. -/
+def runTestsWithEnv (tests : Array Test) : IO UInt32 := do
+  runTestsWithFilter (← IO.getEnv "HEGEL_FILTER") tests
 
 /-- Collected samples along with exact discard and overrun counts from a generation campaign. -/
 structure SampleResult (α : Type) where

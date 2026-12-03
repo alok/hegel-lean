@@ -2,6 +2,7 @@
 """Check that an ordinary Lake consumer inherits the native link dependencies."""
 from pathlib import Path
 import json
+import os
 import subprocess
 import tempfile
 
@@ -19,14 +20,44 @@ lean_exe consumer where
 lean_lib Consumer
 ''')
     (dest / 'Consumer').mkdir()
+    (dest / 'Consumer/Opaque.lean').write_text('''import Hegel
+namespace Consumer.Opaque
+structure OpaqueBox where
+  private mk ::
+  value : Nat
+  deriving Repr
+
+def OpaqueBox.ofNat (n : Nat) : OpaqueBox := ⟨n⟩
+
+inductive SecretBranch where
+  | private hidden (n : Nat)
+  | visible (n : Nat)
+  deriving Repr
+
+def SecretBranch.mkHidden (n : Nat) : SecretBranch := .hidden n
+end Consumer.Opaque
+''')
     (dest / 'Consumer/Properties.lean').write_text('''import Hegel
-open Hegel Hegel.Property
+import Consumer.Opaque
+open Hegel Hegel.Property Consumer.Opaque
 namespace Consumer
 structure Packet where
   n : Nat
   value : Fin (n + 1)
   valid : value.val ≤ n
   deriving Repr, Arbitrary
+def genOpaqueBox [MonadChoice m] : m OpaqueBox := do
+  let n ← MonadChoice.chooseNat 0 5 (Nat.zero_le 5)
+  return OpaqueBox.ofNat n.val
+def genSecretBranch [MonadChoice m] : m SecretBranch :=
+  Choice.oneOf [
+    (fun n => SecretBranch.mkHidden n.val) <$> MonadChoice.chooseNat 0 3 (Nat.zero_le 3),
+    (fun n => SecretBranch.visible n.val) <$> MonadChoice.chooseNat 0 3 (Nat.zero_le 3)
+  ] (List.cons_ne_nil _ _)
+#guard_msgs (drop info) in
+#genstats (draws := 12) (seed := 0) genOpaqueBox
+#guard_msgs (drop info) in
+#genstats (draws := 12) (seed := 0) genSecretBranch
 @[hegel_test] def derived : Property Unit :=
   property% (fun p : Packet => decide (p.value.val ≤ p.n))
 @[hegel_test] def reverseTwice : Property Unit :=
@@ -52,14 +83,26 @@ def main (args : List String) : IO UInt32 := do
                  settings := { database := none, seed := some 42 } }]
   else
     let tests : Array Test := hegel_suite% in Consumer
-    runTests (tests.map fun t => { t with
+    runTestsWithEnv (tests.map fun t => { t with
       settings := { database := none, seed := some 42, maxExamples := 10 } })
 ''')
     subprocess.run(['lake', 'build'], cwd=dest, check=True)
     subprocess.run(['lake', 'test'], cwd=dest, check=True)
+    filtered = subprocess.run(['lake', 'exe', 'consumer'], cwd=dest,
+                              env={**os.environ, 'HEGEL_FILTER': 'reverseTwice'},
+                              capture_output=True, text=True, timeout=60)
+    if filtered.returncode != 0 or 'reverseTwice' not in filtered.stdout or 'derived' in filtered.stdout:
+        raise SystemExit('Downstream HEGEL_FILTER did not run only reverseTwice:\n' +
+                         filtered.stdout + filtered.stderr)
+    unmatched = subprocess.run(['lake', 'exe', 'consumer'], cwd=dest,
+                               env={**os.environ, 'HEGEL_FILTER': 'no_such_property'},
+                               capture_output=True, text=True, timeout=60)
+    if unmatched.returncode != 1 or 'matched 0' not in unmatched.stdout + unmatched.stderr:
+        raise SystemExit('Downstream unmatched HEGEL_FILTER did not exit 1:\n' +
+                         unmatched.stdout + unmatched.stderr)
     failure = subprocess.run(['lake', 'exe', 'consumer', 'fail'], cwd=dest,
                              capture_output=True, text=True, timeout=60)
     if failure.returncode != 1 or 'Draw 1: 5' not in failure.stdout + failure.stderr:
         raise SystemExit('Downstream generated failure did not shrink and exit 1:\n' +
                          failure.stdout + failure.stderr)
-    print('Downstream derivation, imported registration, lake test, and failure exit code passed.')
+    print('Downstream derivation, cross-module #genstats private ctors, HEGEL_FILTER, lake test, and failure exit code passed.')

@@ -23,14 +23,18 @@ feature families to Lean implementations, tests, and explicit language adaptatio
 
 V2 adds `deriving Arbitrary`, size-aware default generators, dependent data and proof-carrying
 subtypes, compiler-checked test registration, `spec_check%` for theorem and axiom statements
-(including dependent hypotheses), first-class observability (`label`, `classify`, `cover!`,
-`feature`, lazy `observe`/`measure`, dynamic `signature`, JSON reports, OpenPBTStats/Tyche traces),
-and a zero-dependency tagless-final generator model (`MonadChoice`, formal `Model.Support` and
-rational `Model.Dist`/`CostDist` proofs, runtime `Tuning`, `#genstats`, `checkGenerator`,
-`checkStrategy`, and `hillClimbTuning`). See [Lean integration](docs/lean-integration.md) and
-[Spec checking, observability, and formal generator models](docs/observability-and-verification.md)
-for examples and supported types. The complete v1 API remains available, and its stable
-baseline is preserved at [v1.0.0](https://github.com/alok/hegel-lean/releases/tag/v1.0.0).
+(including dependent hypotheses and `optParam`/`autoParam` binders), first-class observability
+(`label`, `classify`, `cover!`, `feature`, native `libhegel` statistics forwarding, lazy
+`observe`/`measure`, dynamic `signature`, JSON reports, `Report.diff`, `HEGEL_FILTER`,
+OpenPBTStats/Tyche traces), and a zero-dependency tagless-final generator model (`MonadChoice`,
+swarm testing, formal `Model.Support` and rational `Model.Dist`/`CostDist` uniformity/cost proofs,
+declarative `tuning_schema`/`tuned_choice%`, `#genstats`, `GenStats.Report.diff`,
+`checkGenerator`, `checkStrategy`, and `hillClimbTuning`). See
+[Lean integration](docs/lean-integration.md),
+[Spec checking, observability, and formal generator models](docs/observability-and-verification.md),
+and [Agent-driven testing workflow](docs/agent-workflow.md) for examples and supported types. The
+complete v1 API remains available, and its stable baseline is preserved at
+[v1.0.0](https://github.com/alok/hegel-lean/releases/tag/v1.0.0).
 
 ## Install and run
 

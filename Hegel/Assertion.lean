@@ -10,7 +10,7 @@ class MonadAssertion (m : Type → Type) where
 instance : MonadAssertion Property where
   fail payload := do
     Property.note (.failure payload.diff) payload.message payload.source
-    throw (.failure payload.source.origin payload.message)
+    throw (.failure (← Property.resolveOrigin payload.source.origin) payload.message)
 
 instance : MonadAssertion IO where
   fail payload := throw (IOEnvelope.encode payload)

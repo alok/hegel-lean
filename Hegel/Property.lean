@@ -24,6 +24,13 @@ structure Property.Context where
   finalizers : IO.Ref (Array (IO Unit))
   cleanupDiagnostics : IO.Ref (Array CleanupDiagnostic)
   forks : IO.Ref (Array ForkCleanup)
+  labels : IO.Ref (Array String)
+  covers : IO.Ref (Array CoverEntry)
+  features : IO.Ref (Array (String × FeatureValue))
+  observations : IO.Ref (Array (String × FeatureValue))
+  maxTarget : IO.Ref (Option Float)
+  signature : IO.Ref (Option String)
+  traceObservations : Bool := false
   scope : Scope := .caseSetup
   depth : Nat := 0
   cloneDepth : Nat := 0
@@ -36,13 +43,17 @@ abbrev Property := PropertyT (EIO Abort)
 
 namespace Property
 
-def Context.new (session : Internal.Session.type) (settings : Settings := {}) :
-    BaseIO Context := do
+def Context.new (session : Internal.Session.type) (settings : Settings := {})
+    (traceObservations : Bool := false) : BaseIO Context := do
   return {
     session, settings, journal := ← IO.mkRef #[], events := ← IO.mkRef #[],
     poolLabels := ← Std.Mutex.new #[],
     clock := ← IO.mkRef 0, finalizers := ← IO.mkRef #[]
-    cleanupDiagnostics := ← IO.mkRef #[], forks := ← IO.mkRef #[] }
+    cleanupDiagnostics := ← IO.mkRef #[], forks := ← IO.mkRef #[]
+    labels := ← IO.mkRef #[], covers := ← IO.mkRef #[]
+    features := ← IO.mkRef #[], observations := ← IO.mkRef #[]
+    maxTarget := ← IO.mkRef none, signature := ← IO.mkRef none
+    traceObservations }
 
 def getContext : Property Context := read
 
@@ -131,14 +142,20 @@ def forAllWith (render : α → String) (gen : Gen α) : Property α :=
 
 def forAllSilent (gen : Gen α) : Property α := draw gen
 
+/-- Resolve the active failure origin: an explicit `Property.signature` overrides the default. -/
+def resolveOrigin (defaultOrigin : String) : Property String := do
+  match ← (← getContext).signature.get with
+  | some sig => return sig
+  | none => return defaultOrigin
+
 /-- Origins must be stable across draws so Hegel can group and shrink each bug. -/
 def failure (origin : String) (message : String := "Assertion failed") : Property α := do
   note (.failure none) message
-  throw (.failure origin message)
+  throw (.failure (← resolveOrigin origin) message)
 
 def failureAt (message : String) (source : SourceLocation) : Property α := do
   note (.failure none) message source
-  throw (.failure source.origin message)
+  throw (.failure (← resolveOrigin source.origin) message)
 
 def assertThat (condition : Bool) (origin : String) (message : String := "Assertion failed") :
     Property Unit := unless condition do failure origin message
@@ -165,7 +182,7 @@ def io (action : IO α) (origin : String := "IO exception") : Property α := do
   | .error e =>
     if let some assertion := Assertion.IOEnvelope.decode e then
       note (.failure assertion.diff) assertion.message assertion.source
-      throw (.failure assertion.source.origin assertion.message)
+      throw (.failure (← resolveOrigin assertion.source.origin) assertion.message)
     else failure origin (toString e)
 
 def forEach [Repr α] (gen : Gen α) (body : α → IO Unit) : Property Unit := do
@@ -191,7 +208,10 @@ def resource_ (acquire : IO α) (release : α → IO Unit) : Property Unit := do
   pure ()
 
 /-- Direct the engine toward larger finite scores. -/
-def target (score : Float) (label : String := "score") : Property Unit :=
+def target (score : Float) (label : String := "score") : Property Unit := do
+  if !score.isNaN && !score.isInf then
+    (← getContext).maxTarget.modify fun prev =>
+      some (match prev with | some best => max best score | none => score)
   draw (Gen.native (Internal.target · score label))
 
 /-- Settle structured concurrency before releasing resources, preserving all cleanup attempts. -/

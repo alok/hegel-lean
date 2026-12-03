@@ -8,6 +8,11 @@ structure Result (α : Type) where
   notes : Array Note := #[]
   events : Array PoolEvent := #[]
   cleanupDiagnostics : Array CleanupDiagnostic := #[]
+  labels : Array String := #[]
+  covers : Array CoverEntry := #[]
+  features : Array (String × FeatureValue) := #[]
+  observations : Array (String × FeatureValue) := #[]
+  maxTarget : Option Float := none
 
 def native (action : EIO Internal.EngineError α) : EIO Abort α :=
   action.adapt fun error ↦
@@ -36,7 +41,8 @@ def checkDepth (context : Context) : EIO Abort Unit := do
     throw (.error "Maximum property clone depth exceeded")
 
 def childContext (parent : Context) (session : Internal.Session.type) : BaseIO Context := do
-  let child ← Context.new session parent.settings
+  let child ← Context.new session parent.settings parent.traceObservations
+  child.signature.set (← parent.signature.get)
   return { child with
     cloneDepth := parent.cloneDepth + 1
     scope := parent.scope
@@ -47,16 +53,30 @@ def run (context : Context) (action : Property α) : BaseIO (Result α) := do
   context.events.set #[]
   context.clock.set 0
   context.cleanupDiagnostics.set #[]
+  context.labels.set #[]
+  context.covers.set #[]
+  context.features.set #[]
+  context.observations.set #[]
+  context.maxTarget.set none
   let outcome ← runInContext context action
   return {
     outcome, notes := ← context.journal.get, events := ← context.events.get
-    cleanupDiagnostics := ← context.cleanupDiagnostics.get }
+    cleanupDiagnostics := ← context.cleanupDiagnostics.get
+    labels := ← context.labels.get, covers := ← context.covers.get
+    features := ← context.features.get, observations := ← context.observations.get
+    maxTarget := ← context.maxTarget.get }
 
 /-- Merge a completed worker at the join point, retaining its local event ordering. -/
 def fold (index : Nat) (result : Result α) (label : String := "Branch") : Property Unit := do
   note (.branchHeader index) s!"{label} {index}"
   let parent ← getContext
   parent.cleanupDiagnostics.modify (· ++ result.cleanupDiagnostics)
+  parent.labels.modify (· ++ result.labels)
+  parent.covers.modify (· ++ result.covers)
+  parent.features.modify (· ++ result.features)
+  parent.observations.modify (· ++ result.observations)
+  if let some s := result.maxTarget then
+    parent.maxTarget.modify fun prev => some (match prev with | some b => max b s | none => s)
   let offset ← parent.clock.get
   let maxClock := result.notes.foldl (fun n note ↦ max n (note.clock + 1)) 0
   let maxClock := result.events.foldl (fun n event ↦ max n (event.clock + 1)) maxClock

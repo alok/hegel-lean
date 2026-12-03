@@ -1,5 +1,6 @@
 import Hegel.Gen
 import Hegel.Property
+import Hegel.Observe
 import Hegel.Runner
 import Hegel.Gen.Recursive
 import Hegel.Assertion

@@ -61,6 +61,12 @@ structure Settings where
   showStatistics : Bool := false
   unboundedChoices : Bool := false
   printBlob : Bool := true
+  /-- When true, any unmet `Property.cover` fails an otherwise passing campaign. -/
+  failOnUncovered : Bool := false
+  /-- Directory for OpenPBTStats JSONL observation traces (compatible with Tyche). -/
+  observationsDir : Option System.FilePath := none
+  /-- File path where each finished `Report` is appended as a JSON line. -/
+  reportJsonPath : Option System.FilePath := none
   deriving Repr, Inhabited
 
 structure SettingsError where
@@ -89,9 +95,77 @@ def Settings.validate (settings : Settings) : Except SettingsError Unit := do
     throw ⟨{ context := "Settings.suppressHealthChecks", detail := "unknown health-check bits" }⟩
   for (name, value) in #[
       ("database", settings.database.map toString |>.getD ""),
-      ("databaseKey", settings.databaseKey.getD "")] do
+      ("databaseKey", settings.databaseKey.getD ""),
+      ("observationsDir", settings.observationsDir.map toString |>.getD ""),
+      ("reportJsonPath", settings.reportJsonPath.map toString |>.getD "")] do
     if value.contains '\x00' then
       throw ⟨{ context := "Settings." ++ name, detail := "contains an embedded NUL" }⟩
+
+private def parseEnvBool (name value : String) : Except String Bool :=
+  match value.toLower with
+  | "1" | "true" | "yes" | "on" => .ok true
+  | "0" | "false" | "no" | "off" => .ok false
+  | _ => .error s!"{name}: expected boolean (0/1/true/false), got {value.quote}"
+
+/-- Pure environment-variable override parser, testable without mutating process state. -/
+def Settings.applyEnvLookup (lookup : String → Option String) (settings : Settings := {}) :
+    Except String Settings := do
+  let mut s := settings
+  if let some v := lookup "HEGEL_SEED" then
+    if !v.isEmpty then
+      match v.toNat? with
+      | some n =>
+        if n >= UInt64.size then
+          throw s!"HEGEL_SEED: value {v} exceeds UInt64"
+        s := { s with seed := some n.toUInt64 }
+      | none => throw s!"HEGEL_SEED: expected unsigned integer, got {v.quote}"
+  if let some v := lookup "HEGEL_EXAMPLES" then
+    if !v.isEmpty then
+      match v.toNat? with
+      | some n =>
+        if n >= UInt64.size then
+          throw s!"HEGEL_EXAMPLES: value {v} exceeds UInt64"
+        s := { s with maxExamples := n.toUInt64 }
+      | none => throw s!"HEGEL_EXAMPLES: expected unsigned integer, got {v.quote}"
+  if let some v := lookup "HEGEL_DATABASE" then
+    if v.isEmpty || v == "none" || v == "0" then
+      s := { s with database := none }
+    else
+      s := { s with database := some v }
+  if let some v := lookup "HEGEL_VERBOSITY" then
+    if !v.isEmpty then
+      let verb ← match v.toLower with
+        | "quiet" => pure Verbosity.quiet
+        | "normal" => pure .normal
+        | "verbose" => pure .verbose
+        | "debug" => pure .debug
+        | _ => throw s!"HEGEL_VERBOSITY: expected quiet/normal/verbose/debug, got {v.quote}"
+      s := { s with verbosity := verb }
+  if let some v := lookup "HEGEL_SHOW_STATISTICS" then
+    if !v.isEmpty then
+      s := { s with showStatistics := ← parseEnvBool "HEGEL_SHOW_STATISTICS" v }
+  if let some v := lookup "HEGEL_FAIL_ON_UNCOVERED" then
+    if !v.isEmpty then
+      s := { s with failOnUncovered := ← parseEnvBool "HEGEL_FAIL_ON_UNCOVERED" v }
+  if let some v := lookup "HEGEL_OBSERVATIONS" then
+    if !v.isEmpty then
+      s := { s with observationsDir := some v }
+  if let some v := lookup "HEGEL_REPORT_JSON" then
+    if !v.isEmpty then
+      s := { s with reportJsonPath := some v }
+  return s
+
+/-- Apply explicit `HEGEL_*` environment variable overrides without recompiling.
+Malformed values raise an IO error rather than being silently ignored. -/
+def Settings.applyEnv (settings : Settings := {}) : IO Settings := do
+  let names := #[
+    "HEGEL_SEED", "HEGEL_EXAMPLES", "HEGEL_DATABASE", "HEGEL_VERBOSITY",
+    "HEGEL_SHOW_STATISTICS", "HEGEL_FAIL_ON_UNCOVERED", "HEGEL_OBSERVATIONS", "HEGEL_REPORT_JSON"]
+  let mut entries : Array (String × Option String) := #[]
+  for name in names do
+    entries := entries.push (name, ← IO.getEnv name)
+  let lookup := fun name => (entries.find? (·.1 == name)).bind (·.2)
+  IO.ofExcept ((settings.applyEnvLookup lookup).mapError IO.userError)
 
 /-- Configure additional engine options after allocation and before starting the campaign. -/
 def Settings.configure (session : Internal.Session.type) (settings : Settings) :

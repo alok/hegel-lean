@@ -175,6 +175,82 @@ inductive Reproduction where
   | unstored | unreproducible
   deriving Repr, BEq, Inhabited
 
+/-- A typed value recorded by `Property.feature` or `Property.observe`. -/
+inductive FeatureValue where
+  | number (value : Float)
+  | text (value : String)
+  deriving Repr, BEq, Inhabited
+
+/-- A single per-case coverage observation recorded by `Property.cover` / `Property.cover!`. -/
+structure CoverEntry where
+  name : String
+  met : Bool
+  minPercent : Float := 5.0
+  required : Bool := false
+  deriving Repr, BEq, Inhabited
+
+/-- Aggregated label frequency across passing test cases. -/
+structure LabelStat where
+  name : String
+  count : Nat
+  total : Nat
+  deriving Repr, BEq, Inhabited
+
+def LabelStat.percent (s : LabelStat) : Float :=
+  if s.total == 0 then 0.0 else (s.count.toFloat * 100.0) / s.total.toFloat
+
+/-- Aggregated coverage check across passing test cases. -/
+structure CoverStat where
+  name : String
+  hits : Nat
+  total : Nat
+  minPercent : Float
+  required : Bool := false
+  satisfied : Bool := true
+  deriving Repr, BEq, Inhabited
+
+def CoverStat.percent (s : CoverStat) : Float :=
+  if s.total == 0 then 0.0 else (s.hits.toFloat * 100.0) / s.total.toFloat
+
+/-- Distribution summary for a numeric `Property.feature` across passing test cases. -/
+structure FeatureSummary where
+  name : String
+  count : Nat
+  min : Float
+  p50 : Float
+  p90 : Float
+  max : Float
+  mean : Float
+  deriving Repr, BEq, Inhabited
+
+inductive HealthWarningKind where
+  | uncovered
+  | highDiscardRate
+  | sinkError
+  deriving Repr, BEq, Inhabited
+
+structure HealthWarning where
+  kind : HealthWarningKind
+  message : String
+  deriving Repr, BEq, Inhabited
+
+/-- One evaluated case sent to observation sinks and OpenPBTStats JSONL traces. -/
+structure ObservationCase where
+  property : String
+  status : String
+  statusReason : String := ""
+  representation : String := ""
+  howGenerated : String := "generate"
+  labels : Array String := #[]
+  covers : Array CoverEntry := #[]
+  features : Array (String × FeatureValue) := #[]
+  observations : Array (String × FeatureValue) := #[]
+  score : Option Float := none
+  elapsedNanos : Nat := 0
+  evaluationIndex : Nat := 0
+  seed : Option UInt64 := none
+  deriving Repr, Inhabited
+
 /-- Recover stateful step boundaries and join notes with pool activity by their shared clock. -/
 def Trace.build (notes : Array Note) (events : Array PoolEvent) : Trace := Id.run do
   let mut steps : Array TraceStep := #[]

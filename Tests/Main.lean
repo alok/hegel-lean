@@ -9,6 +9,7 @@ import Tests.Concurrency
 import Tests.Replay
 import Tests.LeanFeatures
 import Tests.SpecCheck
+import Tests.Observability
 
 open Hegel Hegel.Property
 
@@ -192,3 +193,4 @@ def main : IO Unit := do
   Tests.Replay.run
   Tests.LeanFeatures.run
   Tests.SpecCheck.run
+  Tests.Observability.run

@@ -1,5 +1,7 @@
 import Hegel.Property
 import Hegel.Report.Style
+import Hegel.Telemetry
+import Std.Data.HashMap
 
 namespace Hegel
 
@@ -19,6 +21,11 @@ structure CaseResult where
   notes : Array Note := #[]
   events : Array PoolEvent := #[]
   cleanupDiagnostics : Array CleanupDiagnostic := #[]
+  labels : Array String := #[]
+  covers : Array CoverEntry := #[]
+  features : Array (String × FeatureValue) := #[]
+  observations : Array (String × FeatureValue) := #[]
+  maxTarget : Option Float := none
   deriving Repr, Inhabited
 
 def CaseResult.toEvidence (result : CaseResult) : FailureEvidence :=
@@ -61,9 +68,60 @@ structure Report where
   engineOutput : String := ""
   cleanupDiagnostics : Array CleanupDiagnostic := #[]
   reproduction : Reproduction := .unstored
+  labels : Array LabelStat := #[]
+  covers : Array CoverStat := #[]
+  features : Array FeatureSummary := #[]
+  healthWarnings : Array HealthWarning := #[]
   deriving Repr, Inhabited
 
+/-- Pluggable sink receiving every evaluated test case and the finished report. -/
+structure ObservationSink where
+  onCase : ObservationCase → IO Unit
+  onFinish : Report → IO Unit := fun _ => pure ()
+
 def Report.isSuccess (report : Report) : Bool := report.outcome == .passed
+
+/-- Machine-readable JSON encoding of a campaign report for tooling and coding agents. -/
+def Report.toJson (report : Report) : Lean.Json :=
+  let outcomeStr := match report.outcome with
+    | .passed => "passed"
+    | .failed => "failed"
+    | .error => "error"
+    | .nondeterministic => "nondeterministic"
+  let evidenceKind (e : FailureEvidenceStatus) : String := match e with
+    | .reconstructed _ => "reconstructed"
+    | .diverged _ => "diverged"
+    | .skipped _ => "skipped"
+    | .observed _ => "observed"
+  let failuresJson := report.failures.map fun f =>
+    Lean.Json.mkObj [
+      ("origin", Lean.Json.str f.origin),
+      ("message", Lean.Json.str f.message),
+      ("blob", Lean.Json.str f.blob),
+      ("annotations", Lean.Json.arr (f.annotations.map Lean.Json.str)),
+      ("evidence", Lean.Json.str (evidenceKind f.evidence))
+    ]
+  let reproJson := match report.reproduction with
+    | .stored key => Lean.Json.mkObj [("kind", Lean.Json.str "stored"), ("key", Lean.Json.str key)]
+    | .unstored => Lean.Json.mkObj [("kind", Lean.Json.str "unstored")]
+    | .unreproducible => Lean.Json.mkObj [("kind", Lean.Json.str "unreproducible")]
+  Lean.Json.mkObj [
+    ("name", Lean.Json.str report.name),
+    ("outcome", Lean.Json.str outcomeStr),
+    ("evaluations", Lean.Json.num report.evaluations),
+    ("message", Lean.Json.str report.message),
+    ("stats", Lean.Json.mkObj [
+      ("valid", Lean.Json.num report.stats.valid),
+      ("invalid", Lean.Json.num report.stats.invalid),
+      ("overruns", Lean.Json.num report.stats.overruns)
+    ]),
+    ("failures", Lean.Json.arr failuresJson),
+    ("labels", Lean.Json.arr (report.labels.map Telemetry.labelStatToJson)),
+    ("covers", Lean.Json.arr (report.covers.map Telemetry.coverStatToJson)),
+    ("features", Lean.Json.arr (report.features.map Telemetry.featureSummaryToJson)),
+    ("health_warnings", Lean.Json.arr (report.healthWarnings.map Telemetry.healthWarningToJson)),
+    ("reproduction", reproJson)
+  ]
 
 private def Report.renderBody (report : Report) (style : ReportStyle) : String := Id.run do
   let style := { style with color := false }
@@ -92,6 +150,23 @@ private def Report.renderBody (report : Report) (style : ReportStyle) : String :
     if !failure.blob.isEmpty then out := out ++ "\n  Replay blob: " ++ failure.blob
   for diagnostic in report.cleanupDiagnostics do
     out := out ++ "\n  Cleanup failed: " ++ diagnostic.message
+  if !report.labels.isEmpty then
+    out := out ++ "\n  Labels:"
+    for lbl in report.labels do
+      out := out ++ s!"\n    {lbl.name}: {Telemetry.formatPercent lbl.count lbl.total} ({lbl.count}/{lbl.total})"
+  if !report.covers.isEmpty then
+    out := out ++ "\n  Coverage:"
+    for cov in report.covers do
+      let tag := if cov.satisfied then "ok" else "LOW"
+      out := out ++ s!"\n    [{tag}] {cov.name}: {Telemetry.formatPercent cov.hits cov.total} ({cov.hits}/{cov.total}, min {Telemetry.formatFloat1 cov.minPercent}%)"
+  if !report.features.isEmpty then
+    out := out ++ "\n  Features:"
+    for feat in report.features do
+      out := out ++ s!"\n    {feat.name}: min={Telemetry.formatFloat1 feat.min}, p50={Telemetry.formatFloat1 feat.p50}, p90={Telemetry.formatFloat1 feat.p90}, max={Telemetry.formatFloat1 feat.max}, mean={Telemetry.formatFloat1 feat.mean} (n={feat.count})"
+  if !report.healthWarnings.isEmpty then
+    out := out ++ "\n  Health warnings:"
+    for warning in report.healthWarnings do
+      out := out ++ s!"\n    [{Telemetry.healthWarningKindName warning.kind}] {warning.message}"
   if !report.engineOutput.isEmpty then out := out ++ "\n" ++ report.engineOutput
   match report.reproduction with
   | .stored key => out := out ++ "\n  " ++ style.phrases.stored key
@@ -179,23 +254,28 @@ private def leanOrigin (origin : String) : String := Id.run do
   return (String.fromUTF8? bytes).getD origin
 
 private def execute (session : Internal.Session.type) (property : Property Unit)
-    (settings : Settings) : IO CaseResult := do
-  let context ← Property.Context.new session settings
+    (settings : Settings) (traceObservations : Bool := false) : IO CaseResult := do
+  let context ← Property.Context.new session settings traceObservations
   let result ← Property.runInContext context property
   let notes ← context.journal.get
   let events ← context.events.get
   let cleanupDiagnostics ← context.cleanupDiagnostics.get
+  let labels ← context.labels.get
+  let covers ← context.covers.get
+  let features ← context.features.get
+  let observations ← context.observations.get
+  let maxTarget ← context.maxTarget.get
   let annotations := (notes.filter fun note ↦ !note.isFailure).map (·.text)
   let caseResult : CaseResult := match result with
-    | .ok () => { status := .passed, annotations, notes, events }
-    | .error .discard => { status := .discarded, annotations, notes, events }
-    | .error .overrun => { status := .overrun, annotations, notes, events }
+    | .ok () => { status := .passed, annotations, notes, events, labels, covers, features, observations, maxTarget }
+    | .error .discard => { status := .discarded, annotations, notes, events, labels, covers, features, observations, maxTarget }
+    | .error .overrun => { status := .overrun, annotations, notes, events, labels, covers, features, observations, maxTarget }
     | .error (.failure origin message) =>
-      { status := .failed, origin, message, annotations, notes, events }
-    | .error (.error message) => { status := .error, message, annotations, notes, events }
+      { status := .failed, origin, message, annotations, notes, events, labels, covers, features, observations, maxTarget }
+    | .error (.error message) => { status := .error, message, annotations, notes, events, labels, covers, features, observations, maxTarget }
     | .error _ => {
         status := .error, message := "Recursive retry escaped its generator"
-        annotations, notes, events }
+        annotations, notes, events, labels, covers, features, observations, maxTarget }
   let nativeStatus := match caseResult.status with
     | .passed => 0
     | .discarded => 1
@@ -213,24 +293,96 @@ def replay (blob : String) (property : Property Unit) (settings : Settings := {}
     execute session property settings
   finally engineIO (Internal.close session)
 
-/-- Run and shrink a property. Engine errors and failed health checks never count as passes. -/
-def check (name : String) (property : Property Unit) (settings : Settings := {}) : IO Report := do
+private def caseStatusOpenPBTStats : CaseStatus → String
+  | .passed => "passed"
+  | .failed => "failed"
+  | .discarded | .overrun | .error => "gave_up"
+
+/-- Run and shrink a property, optionally streaming per-case observations to a sink.
+Engine errors, unmet required coverage, and failed health checks never count as passes. -/
+def checkWithSink (name : String) (property : Property Unit)
+    (sink? : Option ObservationSink := none) (settings : Settings := {}) : IO Report := do
   try
+    let traceObservations := settings.observationsDir.isSome || sink?.isSome
+    let runStartSecs ← if traceObservations then
+      pure ((← IO.monoNanosNow).toFloat / 1000000000.0)
+    else pure 0.0
     let session ← newSession name settings
     try
       let mut evaluations := 0
       let mut stats : Stats := {}
       let mut observations : Array CaseResult := #[]
+      let mut sawFailure := false
+      let mut labelCounts : Std.HashMap String Nat := {}
+      let mut coverAccum : Std.HashMap String (Nat × Float × Bool) := {}
+      let mut featureAccum : Std.HashMap String (Array Float) := {}
+      let mut obsLines : Array String := #[]
+      let mut sinkWarnings : Array HealthWarning := #[]
       while ← engineIO (Internal.next session) do
-        let result ← execute session property settings
+        let startedNanos ← if traceObservations then IO.monoNanosNow else pure 0
+        let result ← execute session property settings traceObservations
+        let elapsedNanos ← if traceObservations then pure ((← IO.monoNanosNow) - startedNanos) else pure 0
         evaluations := evaluations + 1
         match result.status with
-        | .passed => stats := { stats with valid := stats.valid + 1 }
+        | .passed =>
+          stats := { stats with valid := stats.valid + 1 }
+          -- Deduplicate labels per passing case so label shares remain in [0%, 100%].
+          let mut seenLabels : Array String := #[]
+          for lbl in result.labels do
+            if !seenLabels.contains lbl then seenLabels := seenLabels.push lbl
+          for (featName, featVal) in result.features do
+            match featVal with
+            | .number x =>
+              if !x.isNaN && !x.isInf then
+                let arr := featureAccum.getD featName #[]
+                featureAccum := featureAccum.insert featName (arr.push x)
+            | .text s =>
+              let tag := s!"{featName}={s}"
+              if !seenLabels.contains tag then seenLabels := seenLabels.push tag
+          for lbl in seenLabels do
+            labelCounts := labelCounts.insert lbl (labelCounts.getD lbl 0 + 1)
+          -- Deduplicate cover declarations per passing case.
+          let mut caseCovers : Array CoverEntry := #[]
+          for entry in result.covers do
+            match caseCovers.findIdx? (·.name == entry.name) with
+            | some idx =>
+              let prev := caseCovers[idx]!
+              caseCovers := caseCovers.set! idx {
+                prev with
+                met := prev.met || entry.met
+                minPercent := max prev.minPercent entry.minPercent
+                required := prev.required || entry.required }
+            | none => caseCovers := caseCovers.push entry
+          for entry in caseCovers do
+            let (hits, minPct, req) := coverAccum.getD entry.name (0, entry.minPercent, entry.required)
+            coverAccum := coverAccum.insert entry.name
+              (hits + (if entry.met then 1 else 0), max minPct entry.minPercent, req || entry.required)
         | .discarded => stats := { stats with invalid := stats.invalid + 1 }
         | .overrun => stats := { stats with overruns := stats.overruns + 1 }
         | .failed =>
+          sawFailure := true
           observations := observations.filter (·.origin != result.origin) |>.push result
         | .error => pure ()
+        if traceObservations then
+          let obsCase : ObservationCase := {
+            property := name
+            status := caseStatusOpenPBTStats result.status
+            statusReason := if result.status == .failed || result.status == .error then result.message else ""
+            representation := String.intercalate ", " result.annotations.toList
+            howGenerated := if sawFailure then "shrink" else "generate"
+            labels := result.labels
+            covers := result.covers
+            features := result.features
+            observations := result.observations
+            score := result.maxTarget
+            elapsedNanos
+            evaluationIndex := evaluations
+            seed := settings.seed }
+          if settings.observationsDir.isSome then
+            obsLines := obsLines.push (Telemetry.observationCaseToOpenPBTStatsJson runStartSecs obsCase).compress
+          if let some sink := sink? then
+            if let .error err ← (sink.onCase obsCase).toBaseIO then
+              sinkWarnings := sinkWarnings.push { kind := .sinkError, message := toString err }
         if !result.cleanupDiagnostics.isEmpty then
           let failures := if result.status == .failed then #[{
             origin := result.origin, blob := "", message := result.message
@@ -241,9 +393,10 @@ def check (name : String) (property : Property Unit) (settings : Settings := {})
           return {
             name, outcome := .error, evaluations, stats, failures
             cleanupDiagnostics := result.cleanupDiagnostics
+            healthWarnings := sinkWarnings
             message := "Resource cleanup failed; campaign stopped before further execution" }
         if result.status == .error then
-          return { name, outcome := .error, evaluations, stats, message := result.message }
+          return { name, outcome := .error, evaluations, stats, healthWarnings := sinkWarnings, message := result.message }
       let result ← engineIO (Internal.result session)
       let mut outcome := match result.status with
         | 0 => Outcome.passed
@@ -318,11 +471,55 @@ def check (name : String) (property : Property Unit) (settings : Settings := {})
         else if result.status == 1 &&
             !(settings.database.map toString |>.getD "").isEmpty then
           .stored (settings.databaseKey.getD name) else .unstored
-      return {
+      let labelStats := (labelCounts.toArray.map fun (k, c) =>
+        ({ name := k, count := c, total := stats.valid } : LabelStat)).qsort (·.name < ·.name)
+      let coverStats := (coverAccum.toArray.map fun (k, (hits, minPct, req)) =>
+        let pct := if stats.valid == 0 then 0.0 else (hits.toFloat * 100.0) / stats.valid.toFloat
+        ({ name := k, hits, total := stats.valid, minPercent := minPct, required := req,
+           satisfied := stats.valid > 0 && pct >= minPct } : CoverStat)).qsort (·.name < ·.name)
+      let featureSummaries := (featureAccum.toArray.map fun (k, vals) =>
+        Telemetry.summarizeFeature k vals).qsort (·.name < ·.name)
+      let mut healthWarnings := sinkWarnings
+      let mut unmetRequired : Array String := #[]
+      for cov in coverStats do
+        if !cov.satisfied then
+          let msg := s!"cover {cov.name.quote} met {Telemetry.formatPercent cov.hits cov.total} ({cov.hits}/{cov.total}), below required {Telemetry.formatFloat1 cov.minPercent}%"
+          healthWarnings := healthWarnings.push { kind := .uncovered, message := msg }
+          if cov.required || settings.failOnUncovered then
+            unmetRequired := unmetRequired.push msg
+      if outcome == .passed && !unmetRequired.isEmpty then
+        outcome := .error
+        message := "Coverage requirement not met: " ++ String.intercalate "; " unmetRequired.toList
+      if outcome == .passed && stats.invalid >= 10 && stats.invalid > stats.valid then
+        healthWarnings := healthWarnings.push {
+          kind := .highDiscardRate
+          message := s!"{stats.invalid} discarded vs {stats.valid} valid cases; consider constructing valid inputs directly" }
+      let mut report : Report := {
         name, outcome, evaluations, failures, message, stats, engineOutput
-        cleanupDiagnostics, reproduction }
+        cleanupDiagnostics, reproduction
+        labels := labelStats, covers := coverStats, features := featureSummaries
+        healthWarnings }
+      if let some dir := settings.observationsDir then
+        let infoLine := (Telemetry.reportInfoToOpenPBTStatsJson runStartSecs name report.render).compress
+        let path := dir / Telemetry.safeFileName name
+        if let .error err ← (Telemetry.appendJsonLines path (obsLines.push infoLine)).toBaseIO then
+          report := { report with
+            healthWarnings := report.healthWarnings.push { kind := .sinkError, message := toString err } }
+      if let some jsonPath := settings.reportJsonPath then
+        if let .error err ← (Telemetry.appendJsonLines jsonPath #[report.toJson.compress]).toBaseIO then
+          report := { report with
+            healthWarnings := report.healthWarnings.push { kind := .sinkError, message := toString err } }
+      if let some sink := sink? then
+        if let .error err ← (sink.onFinish report).toBaseIO then
+          report := { report with
+            healthWarnings := report.healthWarnings.push { kind := .sinkError, message := toString err } }
+      return report
     finally engineIO (Internal.close session)
   catch e => return { name, outcome := .error, message := toString e }
+
+/-- Run and shrink a property. Engine errors and failed health checks never count as passes. -/
+def check (name : String) (property : Property Unit) (settings : Settings := {}) : IO Report :=
+  checkWithSink name property none settings
 
 /-- Print a report and raise an IO error unless the property passed. -/
 def check! (name : String) (property : Property Unit) (settings : Settings := {}) : IO Unit := do
@@ -340,6 +537,16 @@ def runTests (tests : Array Test) : IO UInt32 := do
   let mut passed := true
   for test in tests do
     let report ← check test.name test.property test.settings
+    IO.println report.render
+    passed := passed && report.isSuccess
+  return if passed then 0 else 1
+
+/-- Run all named properties, applying `HEGEL_*` environment overrides to each test's settings. -/
+def runTestsWithEnv (tests : Array Test) : IO UInt32 := do
+  let mut passed := true
+  for test in tests do
+    let effective ← test.settings.applyEnv
+    let report ← check test.name test.property effective
     IO.println report.render
     passed := passed && report.isSuccess
   return if passed then 0 else 1

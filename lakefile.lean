@@ -41,7 +41,7 @@ lean_exe hegel_tests where
   root := `Tests.Main
 
 lean_lib Tests where
-  roots := #[`Tests.MacIver, `Tests.Generators, `Tests.Reporting, `Tests.Stateful, `Tests.Safety, `Tests.Concurrency, `Tests.Replay, `Tests.LeanFeatures, `Tests.Registered, `Tests.SpecCheck, `Tests.FuzzHarness]
+  roots := #[`Tests.MacIver, `Tests.Generators, `Tests.Reporting, `Tests.Stateful, `Tests.Safety, `Tests.Concurrency, `Tests.Replay, `Tests.LeanFeatures, `Tests.Registered, `Tests.SpecCheck, `Tests.Observability, `Tests.FuzzHarness]
 
 lean_exe hegel_examples where
   root := `Examples.Main

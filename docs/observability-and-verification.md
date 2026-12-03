@@ -1,0 +1,140 @@
+# Spec Checking, Observability, and Formal Generator Models
+
+`hegel-lean` combines native choice-sequence shrinking (`libhegel`) with four verification and
+observability layers informed by recent property-based testing research:
+
+1. **Specification testing (`spec_check%`)** — test theorem, axiom, and `sorry`'d statements
+   directly (inspired by Verus SpecCheck).
+2. **Observability, coverage, and OpenPBTStats export** — labels, coverage requirements, feature
+   quantiles, lazy trace observations, dynamic failure signatures, JSON reports, and Tyche traces
+   (inspired by Datadog Systems Research's [Ephyra](https://github.com/datadog-labs/ephyra),
+   arXiv:2611.23282).
+3. **Tagless-final generators, formal proofs, and `#genstats`** — write a generator once over
+   `MonadChoice`, prove soundness/completeness (`Model.Support`) and exact rational distributions
+   (`Model.Dist`, `Model.CostDist`) with zero Mathlib dependency, inspect distributions in `#eval`
+   with `#genstats`, and execute the same term on native `libhegel` (inspired by
+   [Basalt](https://github.com/hgoldstein95/basalt), arXiv:2611.21058).
+4. **Generator verification and runtime `Tuning`** — `checkGenerator`, `checkStrategy`, runtime
+   affine weight schedules (`Tuning`), and `hillClimbTuning`, backed by a kernel theorem proving
+   that tuning weights never alters generator support.
+
+## Testing theorem and axiom statements (`spec_check%`)
+
+`spec_check% thm` inspects the *type* of a theorem, axiom, or `sorry`'d declaration and elaborates
+it into a `Property Unit`:
+
+```lean
+axiom subAddSpec (a b : Nat) (h : b ≤ a + 1) : a - b + b = a
+theorem headSpec (xs : List Nat) (h : xs ≠ []) : xs.head h = xs.headD 0 := by sorry
+
+def checkSub : Property Unit := spec_check% subAddSpec               -- refutes with #["0", "1"]
+def checkHead : Property Unit := spec_check% (size := 12) headSpec   -- dependent `h` via `dite`
+```
+
+- Explicit and implicit data binders `(x : α)` / `{x : α}` draw from `Arbitrary α` and record their
+  `Repr` strings like `property%`.
+- Typeclass binders `[C]` are synthesized.
+- Non-dependent `Prop` hypotheses discard via `Property.assume (decide P)` rather than counting
+  vacuous cases as passes; campaigns with zero valid examples always error.
+- **Dependent `Prop` hypotheses** (used in later types or terms, such as `(⟨0, h⟩ : Fin n)` or
+  `xs.head h`) elaborate through `dite`, supplying a genuine kernel proof `h : P` on the accepted
+  branch and `Property.discard` otherwise.
+- `let` bindings in the telescope are preserved.
+- Polymorphic or universe-polymorphic statements must be instantiated explicitly, e.g.
+  `spec_check% (@List.reverse_reverse Nat)`. Undecidable hypotheses or conclusions are compile-time
+  errors.
+
+## Observability, coverage, signatures, and OpenPBTStats
+
+Inside any `Property`:
+
+```lean
+let n ← forAll! (Gen.nat 0 50)
+Property.classify (n == 0) "zero"
+Property.cover! (n >= 25) "upper-half" 20.0
+Property.featureNat "n" n
+Property.featureText "parity" (if n % 2 == 0 then "even" else "odd")
+Property.observeNat "expensive-metric" (fun _ => n * n)   -- evaluated only when a sink is active
+let _ ← Property.measure "work" (pure ())                 -- timed in µs only when tracing
+```
+
+- `Property.label` / `Property.classify` aggregate deduplicated passing-case shares into
+  `Report.labels`.
+- `Property.cover` emits a `HealthWarning` (`.uncovered`) if fewer than `minPercent`% of passing
+  cases satisfy the condition; `Property.cover!` (or `Settings.failOnUncovered := true`) turns an
+  otherwise-passing under-covered campaign into `Outcome.error`.
+- `Property.feature*` computes `min`, `p50`, `p90`, `max`, and `mean` across passing cases
+  (ignoring `NaN`/`±Inf`), and `featureText` also records `"name=value"` labels.
+- `Property.observe*` and `Property.measure` are strictly lazy: their closures and timers run only
+  when `Settings.observationsDir` is set or `checkWithSink` attaches an `ObservationSink`.
+- `Property.signature` and `Property.withSignature` override the failure origin for assertions
+  inside a case, letting `reportMultipleFailures := true` discover, separate, shrink, and replay
+  distinct bug classes raised from a single assertion (including origins containing embedded NULs).
+- `Report.toJson` encodes the full report (outcome, stats, failures, labels, covers, features,
+  health warnings). Setting `Settings.reportJsonPath` appends one JSON line per run; setting
+  `Settings.observationsDir` writes OpenPBTStats JSONL traces compatible with
+  [Tyche](https://github.com/tyche-pbt/tyche-extension).
+- `Settings.applyEnv` and `runTestsWithEnv` apply `HEGEL_SEED`, `HEGEL_EXAMPLES`, `HEGEL_DATABASE`,
+  `HEGEL_VERBOSITY`, `HEGEL_SHOW_STATISTICS`, `HEGEL_FAIL_ON_UNCOVERED`, `HEGEL_OBSERVATIONS`, and
+  `HEGEL_REPORT_JSON` without recompiling, rejecting malformed values explicitly.
+
+## Tagless-final generators, formal proofs, `Tuning`, and `#genstats`
+
+Write a generator once polymorphically over `[MonadChoice m]` (`Hegel/Model.lean`):
+
+```lean
+def genBST [MonadChoice m] (θ : Tuning) : Nat → Nat → Nat → m BST
+  | 0, _, _ => pure .leaf
+  | d + 1, lo, hi =>
+    if h : lo ≤ hi then
+      Choice.frequencyTuned θ 0 (d + 1)
+        [ pure .leaf
+        , do
+            let k ← MonadChoice.chooseNat lo hi h
+            let l ← if k.val == 0 then pure .leaf else genBST θ d lo (k.val - 1)
+            let r ← genBST θ d (k.val + 1) hi
+            return .node l k.val r ]
+        (List.cons_ne_nil _ _)
+    else pure .leaf
+```
+
+The same definition has four interpretations:
+
+| Interpretation | Module | Purpose |
+| --- | --- | --- |
+| `Hegel.Gen` | `Hegel.Model` | Native `libhegel` execution with shrinking, targeting, and replay |
+| `Model.Support` | `Hegel.Model` | Kernel-checked `IsSoundFor`, `IsCompleteFor`, `IsSoundAndComplete` (0 Mathlib) |
+| `Model.Dist`, `Model.CostDist` | `Hegel.Model` | Exact rational sub-probability mass functions (`Rat`), expectations, choice cost |
+| `Model.StatGen` | `Hegel.Model`, `Hegel.GenStats` | Pure seeded `StdGen` interpreter driving editor-time `#genstats` |
+
+### Runtime `Tuning` with kernel-checked support invariance
+
+`Tuning` stores affine depth-dependent weights `(base, slope)` evaluated as
+`max base 1 + depth * slope` (`Tuning.weight_pos` proves `0 < θ.weight i d`). Because every branch
+retains positive weight, `Model.support_frequencyTuned_eq_oneOf` proves in Lean's kernel that
+changing `Tuning` never alters the generator's support. Thus `hillClimbTuning` (or an external
+agent editing `Tuning.toJson`/`Tuning.fromJson?`) can optimize empirical objectives like diversity
+or tree depth while preserving soundness and completeness proofs (see `Tests/Model.lean`).
+
+### Inspecting and verifying generators
+
+- **Editor-time `#genstats`**: `#genstats (draws := 500) (seed := 7) myGen` runs `Model.StatGen`
+  in `#eval` (no native library needed), automatically derives structural constructor-count sizes
+  and head-constructor histograms for plain inductives, and formats output with `Nat`-only
+  arithmetic so it is testable under `#guard_msgs`.
+- **Runtime `genStats`**: `genStats "label" myHegelGen 200` produces the same `GenStats.Report`
+  (text + JSON) from real `libhegel` samples.
+- **`checkGenerator` / `checkGeneratorProp`**: tests that every generated value satisfies a support
+  predicate, shrinking and replaying violations while tracking user metrics as features.
+- **`checkStrategy`**: checks a generator against a property's `assume` domain in an isolated
+  child context so inner labels, features, signatures, and finalizers cannot leak into the strategy
+  report, rejecting generators whose in-domain rate falls below `minValidPercent`%.
+
+## Trust boundaries
+
+- `Model.Support`, `Model.Dist`, `Model.CostDist`, and `Tuning` theorems are kernel-checked by Lean
+  with only standard axioms (`propext`, `Classical.choice`, `Quot.sound`) and no `sorry` or Mathlib.
+- `spec_check%`, `checkGenerator`, `checkStrategy`, `cover!`, and `genStats` provide empirical
+  evidence executed through native `libhegel` (or `StdGen` for `#genstats`); passing a finite
+  campaign never proves a universally quantified theorem, and the C bridge and native engine remain
+  outside Lean's kernel.

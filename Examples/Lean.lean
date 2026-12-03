@@ -20,6 +20,42 @@ structure IndexedValue where
   -- `n.property` is a proof usable by Lean, including after shrinking and replay.
   assertProp! ((n.val + 2) % 2 = 0)
 
+theorem headMatchesHeadD (xs : List Nat) (h : xs ≠ []) : xs.head h = xs.headD 0 := by
+  cases xs with
+  | nil => contradiction
+  | cons _ _ => rfl
+
+@[hegel_test] def checkedSpec : Property Unit :=
+  spec_check% (size := 12) headMatchesHeadD
+
+/-- A polymorphic generator written once: proved sound & complete via `Model.Support`,
+inspected in the editor via `#genstats`, and executed natively on `libhegel` below. -/
+def genOrderedPair [MonadChoice m] (bound : Nat) : m (Nat × Nat) := do
+  let a ← MonadChoice.chooseNat 0 bound (Nat.zero_le bound)
+  let b ← MonadChoice.chooseNat 0 bound (Nat.zero_le bound)
+  return (min a.val b.val, max a.val b.val)
+
+theorem genOrderedPair_soundAndComplete (bound : Nat) :
+    Model.IsSoundAndComplete (genOrderedPair bound) (fun p => p.1 ≤ p.2 ∧ p.2 ≤ bound) := by
+  intro ⟨lo, hi⟩
+  simp only [genOrderedPair, Model.support_bind, Model.support_chooseNat, Model.support_pure, true_and]
+  constructor
+  · rintro ⟨a, b, hpair⟩
+    cases hpair
+    have ha := a.property.2
+    have hb := b.property.2
+    omega
+  · rintro ⟨hle, hbd⟩
+    refine ⟨⟨lo, Nat.zero_le lo, Nat.le_trans hle hbd⟩, ⟨hi, Nat.zero_le hi, hbd⟩, ?_⟩
+    simp [Nat.min_eq_left hle, Nat.max_eq_right hle]
+
+@[hegel_test] def observableOrderedPair : Property Unit := do
+  let (lo, hi) ← forAll! (genOrderedPair 20)
+  Property.classify (lo == hi) "degenerate"
+  Property.cover! (lo < hi) "non-empty" 20.0
+  Property.featureNat "span" (hi - lo)
+  assertProp! (lo ≤ hi ∧ hi ≤ 20)
+
 end LeanExamples
 
 def main : IO UInt32 :=

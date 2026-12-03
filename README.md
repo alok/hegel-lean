@@ -22,7 +22,13 @@ and persistent replay. The [port inventory](scripts/port-api.json) maps the refe
 feature families to Lean implementations, tests, and explicit language adaptations.
 
 V2 adds `deriving Arbitrary`, size-aware default generators, dependent data and proof-carrying
-subtypes, and compiler-checked test registration. See [Lean integration](docs/lean-integration.md)
+subtypes, compiler-checked test registration, `spec_check%` for theorem and axiom statements
+(including dependent hypotheses), first-class observability (`label`, `classify`, `cover!`,
+`feature`, lazy `observe`/`measure`, dynamic `signature`, JSON reports, OpenPBTStats/Tyche traces),
+and a zero-dependency tagless-final generator model (`MonadChoice`, formal `Model.Support` and
+rational `Model.Dist`/`CostDist` proofs, runtime `Tuning`, `#genstats`, `checkGenerator`,
+`checkStrategy`, and `hillClimbTuning`). See [Lean integration](docs/lean-integration.md) and
+[Spec checking, observability, and formal generator models](docs/observability-and-verification.md)
 for examples and supported types. The complete v1 API remains available, and its stable
 baseline is preserved at [v1.0.0](https://github.com/alok/hegel-lean/releases/tag/v1.0.0).
 

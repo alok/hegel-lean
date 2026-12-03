@@ -95,39 +95,47 @@ private def lamPrefixToForall : Nat → Expr → Expr
   | n + 1, .lam name dom body info => .forallE name dom (lamPrefixToForall n body) info
   | _, e => e
 
-private partial def stripAllParamAnnotations : Expr → Expr
+private partial def stripAllParamAnnotationsM (e : Expr) : MetaM Expr := do
+  let e ← whnfRNoZeta e
+  match e with
   | .forallE name dom body info =>
-    .forallE name (stripParamAnnotations dom) (stripAllParamAnnotations body) info
+    let dom' := stripParamAnnotations dom
+    withLocalDecl name info dom' fun x => do
+      let body' ← stripAllParamAnnotationsM (body.instantiate1 x)
+      return .forallE name dom' (body'.abstract #[x]) info
   | .letE name ty val body nondep =>
-    .letE name ty val (stripAllParamAnnotations body) nondep
-  | e => e
+    withLetDecl name ty val fun x => do
+      let body' ← stripAllParamAnnotationsM (body.instantiate1 x)
+      return .letE name ty val (body'.abstract #[x]) nondep
+  | _ => return e
 
-private partial def hasParamAnnotation : Expr → Bool
-  | .forallE _ dom body _ =>
+private partial def hasParamAnnotationM (e : Expr) : MetaM Bool := do
+  let e ← whnfRNoZeta e
+  match e with
+  | .forallE name dom body info =>
     let d := dom.consumeMData
-    d.isOptParam || d.isAutoParam || hasParamAnnotation body
-  | .letE _ _ _ body _ => hasParamAnnotation body
-  | _ => false
+    if d.isOptParam || d.isAutoParam then return true
+    withLocalDecl name info dom fun x =>
+      hasParamAnnotationM (body.instantiate1 x)
+  | .letE name ty val body _ =>
+    withLetDecl name ty val fun x =>
+      hasParamAnnotationM (body.instantiate1 x)
+  | _ => return false
 
 private partial def unwrapParens (stx : Syntax) : Syntax :=
   match stx with
   | `(($inner)) => unwrapParens inner
+  | `(($inner : _)) => unwrapParens inner
   | _ => stx
 
-private def elabWithStrippedParamAnnotations? (stx : Syntax) : TermElabM (Option Expr) := do
-  let inner := unwrapParens stx
-  let (fnStx, args?) : Syntax × Option (Array Syntax) :=
-    if inner.isIdent then (inner, none)
-    else match inner with
-      | `($fn:ident $args*) => (fn, some args)
-      | _ => (inner, none)
-  unless fnStx.isIdent do return none
-  let some name ← (try some <$> realizeGlobalConstNoOverloadWithInfo fnStx catch _ => pure none)
-    | return none
-  let info ← getConstInfo name
-  unless hasParamAnnotation info.type do return none
-  let us ← info.levelParams.mapM fun _ => mkFreshLevelMVar
-  let ty := stripAllParamAnnotations (info.type.instantiateLevelParams info.levelParams us)
+private def findLocalDecl? (stx : Syntax) : TermElabM (Option LocalDecl) := do
+  unless stx.isIdent do return none
+  return (← getLCtx).findFromUserName? stx.getId
+
+private def elabAppWithStrippedType (stx fnStx : Syntax) (args? : Option (Array Syntax))
+    (rawType : Expr) : TermElabM (Option Expr) := do
+  unless ← hasParamAnnotationM rawType do return none
+  let ty ← stripAllParamAnnotationsM rawType
   let freshName ← mkFreshUserName `_specCheckFn
   withLocalDeclD freshName ty fun fvar => do
     let fnId := mkIdentFrom fnStx freshName
@@ -147,11 +155,37 @@ private def elabWithStrippedParamAnnotations? (stx : Syntax) : TermElabM (Option
       return some (lamPrefixToForall abstracted.mvars.size abstracted.expr)
     return some type
 
-/-- The statement to check: a constant's declared type, keeping its implicit binders, or the
-type of an arbitrary term (abstracting any implicit argument metavariables into binders and
-preserving `optParam`/`autoParam` binders rather than collapsing them to their defaults). -/
+private def elabWithStrippedParamAnnotations? (stx : Syntax) : TermElabM (Option Expr) := do
+  let inner := unwrapParens stx
+  let (fnStx, args?) : Syntax × Option (Array Syntax) :=
+    if inner.isIdent then (inner, none)
+    else match inner with
+      | `($fn:ident $args*) => (fn, some args)
+      | _ => (inner, none)
+  unless fnStx.isIdent do return none
+  if let some decl ← findLocalDecl? fnStx then
+    synthesizeSyntheticMVarsNoPostponing
+    let declType ← instantiateMVars decl.type
+    if ← hasParamAnnotationM declType then
+      addTermInfo' fnStx decl.toExpr
+      return ← elabAppWithStrippedType stx fnStx args? declType
+    return none
+  let some name ← (try some <$> realizeGlobalConstNoOverloadWithInfo fnStx catch _ => pure none)
+    | return none
+  let info ← getConstInfo name
+  let us ← info.levelParams.mapM fun _ => mkFreshLevelMVar
+  let rawType := info.type.instantiateLevelParams info.levelParams us
+  elabAppWithStrippedType stx fnStx args? rawType
+
+/-- The statement to check: a local hypothesis or constant's declared type (preserving local
+shadowing and implicit binders), or the type of an arbitrary term (abstracting implicit argument
+metavariables into binders and stripping `optParam`/`autoParam` annotations through type aliases). -/
 def statement (stx : Syntax) : TermElabM Expr := do
   if stx.isIdent then
+    if let some decl ← findLocalDecl? stx then
+      addTermInfo' stx decl.toExpr
+      synthesizeSyntheticMVarsNoPostponing
+      return ← instantiateMVars decl.type
     if let some name ← (try some <$> realizeGlobalConstNoOverloadWithInfo stx catch _ => pure none) then
       let info ← getConstInfo name
       unless info.levelParams.isEmpty do

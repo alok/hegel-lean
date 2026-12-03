@@ -82,6 +82,14 @@ axiom optAndAutoSpec (n : Nat := 1) (h : 0 < n := by omega) : n ≥ 1
 axiom optPolySpec {α : Type u} (n : Nat := 0) : n < 3
 axiom autoPolySpec {α : Type} (n : Nat) (h : 0 < n := by omega) : (⟨0, h⟩ : Fin n).val = 1
 
+/-- `abbrev`-aliased `optParam`, multi-`optParam`, `autoParam` referencing an earlier `optParam`,
+and a global theorem used to verify local-variable shadowing precedence. -/
+abbrev OptAliasSpec := (n : Nat := 0) → n < 3
+axiom aliasedOptSpec : OptAliasSpec
+axiom twoOptSpec (a : Nat := 0) (b : Nat := 0) : a + b = b
+axiom autoRefEarlierOpt (n : Nat := 0) (h : n < 10 := by omega) : n < 5
+theorem shadowedGlobalSpec : True := trivial
+
 /-- Verify `spec_check%` genuinely preserves `.letE` bindings rather than zeta-duplicating them. -/
 axiom letPreservedSpec (n : Nat) : let m := n * n + 1; m + m = 2 * m
 
@@ -192,6 +200,23 @@ def run : IO Unit := do
   refutes "false autoParam dependent hypothesis" (spec_check% falseAutoDepHypSpec) #["1"]
   refutes "polymorphic autoParam after (α := Nat)" (spec_check% (autoPolySpec (α := Nat))) #["1"]
   let _ ← passes "combined optParam and autoParam" (spec_check% optAndAutoSpec)
+  refutes "explicit @optPolySpec Nat" (spec_check% (@optPolySpec Nat)) #["3"]
+  refutes "abbrev-aliased optParam (bare)" (spec_check% aliasedOptSpec) #["3"]
+  refutes "abbrev-aliased optParam (parenthesized)" (spec_check% (aliasedOptSpec)) #["3"]
+  refutes "wildcard type ascription on optParam" (spec_check% (optFalseSpec : _)) #["3"]
+  refutes "named second optParam still generates first" (spec_check% (twoOptSpec (b := 3))) #["1"]
+  refutes "autoParam referencing earlier optParam" (spec_check% (autoRefEarlierOpt)) #["5"]
+  let localOptProp (h : (n : Nat := 0) → n < 3) : Property Unit := spec_check% h
+  let localOptParenProp (h : (n : Nat := 0) → n < 3) : Property Unit := spec_check% (h)
+  let localLetOptProp : Property Unit :=
+    let h : (n : Nat := 0) → n < 3 := @optFalseSpec
+    spec_check% h
+  let shadowProp (shadowedGlobalSpec : ∀ n : Nat, n < 3) : Property Unit :=
+    spec_check% shadowedGlobalSpec
+  refutes "local optParam hypothesis" (localOptProp @optFalseSpec) #["3"]
+  refutes "parenthesized local optParam hypothesis" (localOptParenProp @optFalseSpec) #["3"]
+  refutes "local let-bound optParam alias" localLetOptProp #["3"]
+  refutes "local variable shadows global theorem" (shadowProp fun n => optFalseSpec n) #["3"]
   let vacuous ← check "vacuous hypothesis" (spec_check% vacuousSpec) settings
   require (vacuous.outcome == .error) s!"Vacuous hypothesis must not pass: {vacuous.render}"
   IO.println "ok: spec_check% vacuous hypothesis rejected (never passes)"

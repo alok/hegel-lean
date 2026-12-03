@@ -50,6 +50,36 @@ axiom vacuousSpec (n : Nat) (h : n < 0) : n = 999
 /-- Chained dependent hypotheses: `n = 0` and `n = 1` are discarded, so false conclusion shrinks to `2`. -/
 axiom falseChainedDepSpec (n : Nat) (h1 : 0 < n) (h2 : 1 < n) : (⟨1, h2⟩ : Fin n).val = 0
 
+/-- Polymorphic theorem with implicit value binders `{xs ys : List α}` after `{α : Type}`. -/
+theorem implicitAppendLen {α : Type} {xs ys : List α} :
+    (xs ++ ys).length = xs.length + ys.length := List.length_append
+
+/-- False universe-polymorphic theorem with implicit data binders `{as bs : List α}`. -/
+axiom falseRevAppend {α : Type u} {as bs : List α} :
+    (as ++ bs).reverse = as.reverse ++ bs.reverse
+
+/-- Implicit dependent `Prop` hypothesis. -/
+theorem implicitDepHyp {n : Nat} {h : 0 < n} : (⟨0, h⟩ : Fin n).val = 0 := rfl
+
+/-- Dependent data binder (`Subtype`) whose predicate references an earlier `Prop` hypothesis `h`. -/
+axiom depDataAfterProp (n : Nat) (h : 0 < n) (k : {x : Nat // x ≤ (⟨0, h⟩ : Fin n).val}) : k.val = 0
+
+/-- Dependent `let` binding whose local name appears in a dependent `Fin` type. -/
+theorem depLetSpec (n : Nat) : let m := n + 1; (⟨n, Nat.lt_succ_self n⟩ : Fin m).val = n := rfl
+
+/-- Verify `spec_check%` genuinely preserves `.letE` bindings rather than zeta-duplicating them. -/
+axiom letPreservedSpec (n : Nat) : let m := n * n + 1; m + m = 2 * m
+
+private def letPreservedProp : Property Unit := spec_check% letPreservedSpec
+
+open Lean Meta in
+#eval show MetaM Unit from do
+  let info ← getConstInfo ``letPreservedProp
+  let some val := info.value? | throwError "missing definition value"
+  let hasLet := Option.isSome <| val.find? fun e => match e with | .letE .. => true | _ => false
+  unless hasLet do
+    throwError "spec_check% zeta-reduced `.letE` instead of preserving the `let` binding"
+
 /-- Undecidable hypothesis is rejected at elaboration time. -/
 axiom undecidableHyp (n : Nat) (h : ∃ k : Nat, k * k = n) : n ≥ 0
 
@@ -72,6 +102,12 @@ error: spec_check%: `List.reverse_reverse` is universe polymorphic; instantiate 
 -/
 #guard_msgs in
 example : Property Unit := spec_check% List.reverse_reverse
+
+/--
+error: spec_check%: `(List.reverse_reverse)` has unresolved universe parameters; instantiate its type arguments
+-/
+#guard_msgs in
+example : Property Unit := spec_check% (List.reverse_reverse)
 
 /--
 error: spec_check%: `(fun n : Nat => n)` is not a proof of a proposition; its type is
@@ -119,9 +155,17 @@ def run : IO Unit := do
   refutes "false dependent Fin spec" (spec_check% falseDependentSpec) #["1"]
   refutes "false dependent List.head spec" (spec_check% (size := 10) falseDependentHeadSpec) #["[0]"]
   let _ ← passes "let binding in statement" (spec_check% letBindingSpec)
+  let _ ← passes "dependent let binding" (spec_check% depLetSpec)
+  let _ ← passes "preserved let binding" letPreservedProp
   refutes "false let binding spec" (spec_check% falseLetBindingSpec) #["0"]
   refutes "partially applied axiom" (spec_check% (subAddSpec 5)) #["6"]
   refutes "chained dependent hypotheses" (spec_check% falseChainedDepSpec) #["2"]
+  let _ ← passes "implicit binders after (α := Nat)" (spec_check% (size := 8) (implicitAppendLen (α := Nat)))
+  let _ ← passes "List.reverse_append (α := Nat)" (spec_check% (size := 8) (List.reverse_append (α := Nat)))
+  let _ ← passes "parenthesized Nat.le_trans" (spec_check% (size := 3) (Nat.le_trans))
+  let _ ← passes "implicit dependent Prop hypothesis" (spec_check% (implicitDepHyp))
+  let _ ← passes "dependent data binder after Prop hypothesis" (spec_check% (size := 8) depDataAfterProp)
+  refutes "false universe-poly implicit binders" (spec_check% (size := 8) (falseRevAppend (α := Nat))) #["[0]", "[1]"]
   let vacuous ← check "vacuous hypothesis" (spec_check% vacuousSpec) settings
   require (vacuous.outcome == .error) s!"Vacuous hypothesis must not pass: {vacuous.render}"
   IO.println "ok: spec_check% vacuous hypothesis rejected (never passes)"

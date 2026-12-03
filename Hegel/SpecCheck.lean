@@ -34,9 +34,12 @@ private def decideOrThrow (p : Expr) (role : String) : MetaM Expr := do
   let dec ← synthDecidableOrThrow p role
   mkAppOptM ``decide #[some p, some dec]
 
+private def whnfRNoZeta (e : Expr) : MetaM Expr :=
+  withConfig (fun cfg => { cfg with zeta := false, zetaDelta := false }) (whnfR e)
+
 /-- Build a `Property Unit` checking the proposition `type`. -/
 partial def build (type : Expr) (source size : Expr) : MetaM Expr := do
-  let type ← whnfR type
+  let type ← whnfRNoZeta type
   match type with
   | .letE name ty val body _ =>
     withLetDecl name ty val fun x => do
@@ -80,8 +83,12 @@ partial def build (type : Expr) (source size : Expr) : MetaM Expr := do
         some (← decideOrThrow type "conclusion"), some (mkStrLit "Specification is false"),
         some source]
 
+private def lamPrefixToForall : Nat → Expr → Expr
+  | n + 1, .lam name dom body info => .forallE name dom (lamPrefixToForall n body) info
+  | _, e => e
+
 /-- The statement to check: a constant's declared type, keeping its implicit binders, or the
-type of an arbitrary term (for instantiating polymorphic statements). -/
+type of an arbitrary term (abstracting any implicit argument metavariables into binders). -/
 def statement (stx : Syntax) : TermElabM Expr := do
   if stx.isIdent then
     if let some name ← (try some <$> realizeGlobalConstNoOverloadWithInfo stx catch _ => pure none) then
@@ -92,7 +99,13 @@ def statement (stx : Syntax) : TermElabM Expr := do
       return info.type
   let e ← elabTerm stx none
   synthesizeSyntheticMVarsNoPostponing
-  instantiateMVars (← inferType e)
+  let type ← instantiateMVars (← inferType e)
+  if type.hasMVar then
+    let abstracted ← abstractMVars type
+    unless abstracted.paramNames.isEmpty do
+      throwError "spec_check%: `{stx}` has unresolved universe parameters; instantiate its type arguments"
+    return lamPrefixToForall abstracted.mvars.size abstracted.expr
+  return type
 
 def elabSpecCheck (stx size : Syntax) : TermElabM Expr := do
   let type ← statement stx

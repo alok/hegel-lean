@@ -41,9 +41,10 @@ def checkHead : Property Unit := spec_check% (size := 12) headSpec   -- dependen
   branch and `Property.discard` otherwise.
 - `let` bindings in the telescope are preserved without zeta-duplicating their right-hand sides.
 - `optParam` and `autoParam` binders (such as `(n : Nat := 0)` or `(h : 0 < n := by omega)`) have
-  their default/tactic annotations stripped so `spec_check%` tests across the full `Arbitrary`
-  domain instead of collapsing to the default value, both for bare identifiers and partial/named
-  applications like `spec_check% (optPolySpec (α := Nat))`.
+  their default/tactic annotations stripped (including through `abbrev` aliases, local hypotheses,
+  wildcard type ascriptions, and partial/named applications like `spec_check% (optPolySpec (α := Nat))`)
+  so `spec_check%` tests across the full `Arbitrary` domain instead of collapsing to defaults.
+  Local variables shadow globals with the same name as expected.
 - Polymorphic or universe-polymorphic statements must be instantiated explicitly, e.g.
   `spec_check% (List.reverse_append (α := Nat))` or `spec_check% (@List.reverse_reverse Nat)`;
   remaining implicit value/proof binders are automatically abstracted into generated parameters or
@@ -64,10 +65,12 @@ let _ ← Property.measure "work" (pure ())                 -- timed in µs only
 ```
 
 - `Property.label` / `Property.classify` aggregate deduplicated generation-phase passing-case shares
-  into `Report.labels` and forward to native `libhegel` (`hegel_event`) so
-  `Settings.showStatistics := true` emits native statistics in `Report.engineOutput`. Shrink-phase
-  probes are excluded from label, coverage, and feature aggregation so failing-campaign statistics
-  are never contaminated by binary-search shrink probes.
+  into `Report.labels` and forward to native `libhegel` (`hegel_event`, with injective escaping for
+  embedded NULs and backslashes) so `Settings.showStatistics := true` emits native statistics in
+  `Report.engineOutput` (including events emitted on concurrent cloned branch handles). Shrink-phase
+  probes are identified from exact `libhegel` engine phase transitions (`Internal.phase`) and
+  excluded from label, coverage, and feature aggregation—even on early-exhausted multi-failure
+  campaigns—so failing-campaign statistics are never contaminated by shrink probes.
 - `Property.cover` emits a `HealthWarning` (`.uncovered`) if fewer than `minPercent`% of
   generation-phase passing cases satisfy the condition; `Property.cover!` (or
   `Settings.failOnUncovered := true`) turns an otherwise-passing under-covered campaign into
@@ -123,7 +126,7 @@ The same definition has four interpretations:
 | --- | --- | --- |
 | `Hegel.Gen` | `Hegel.Model` | Native `libhegel` execution with shrinking, targeting, and replay |
 | `Model.Support` | `Hegel.Model` | Kernel-checked `IsSoundFor`, `IsCompleteFor`, `IsSoundAndComplete` (0 Mathlib) |
-| `Model.Dist`, `Model.CostDist` | `Hegel.Model` | Exact rational sub-probability mass functions (`Rat`), `Dist.compress`, `IsAlmostSure`, `IsUniform`, `IsCostBounded`, and compositional sub-probability & choice-cost laws |
+| `Model.Dist`, `Model.CostDist` | `Hegel.Model` | Exact rational sub-probability mass functions (`Rat`), `Dist.compress`, `IsAlmostSure`, `IsUniform`, `IsCostBounded`, `IsMaxCostBounded`, and compositional sub-probability & choice-cost laws |
 | `Model.StatGen` | `Hegel.Model`, `Hegel.GenStats` | Pure seeded `StdGen` interpreter driving editor-time `#genstats` and `GenStats.Report.diff` |
 
 Recursive polymorphic generators can use `Choice.boundedFix` or `MonadChoice.defer` to delay
@@ -137,10 +140,11 @@ Per-case nonempty feature masks (`Choice.swarmSubset`, `Choice.swarmWith`, `Choi
 swarm testing polymorphically over `[MonadChoice m]`: one anchor branch is guaranteed active and
 every other branch is toggled with `Choice.chooseBool` (which `libhegel` shrinks toward `false`,
 minimizing the active feature mask on failure). `Model.support_swarmWith` /
-`Model.support_swarmWithTuned`, `Model.Dist.totalMass_swarm*`, and
-`Model.CostDist.expectedChoices_swarmSubset` prove in Lean's kernel that swarm masking preserves
-support, never rejects (`totalMass = 1`), can isolate any single branch, and costs exactly
-`xs.length` random choices.
+`Model.support_swarmWithTuned`, `Model.support_swarmSubset_sublist`, `Model.Dist.totalMass_swarm*`,
+`Model.CostDist.expectedChoices_swarmSubset`, and `Model.CostDist.isMaxCostBounded_swarm*` prove in
+Lean's kernel that swarm masking preserves support, never rejects (`totalMass = 1`), can enable any
+nonempty subset of cooperating branches without suppressors, and costs exactly `xs.length` random
+choices for the mask.
 
 ### Runtime `Tuning`, `tuning_schema`, and `tuned_choice%`
 

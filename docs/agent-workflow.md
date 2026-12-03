@@ -29,10 +29,10 @@ Author domain generators polymorphically over `[MonadChoice m]` (`Hegel/Model.le
   `Choice.swarmWithTuned` to disable suppressor operations on a per-case basis while letting
   `libhegel` shrink the active feature subset on failure.
 - Prove soundness/completeness (`Model.Support`), almost-sure termination (`Model.IsAlmostSure`),
-  uniformity (`Model.IsUniform`), and choice-cost bounds (`Model.IsCostBounded`) once in Lean's
-  kernel (zero `sorry`, zero Mathlib). Because `Model.support_frequencyTuned_eq_oneOf` and
-  `Model.support_swarmWith` hold for every `Tuning` schedule, runtime tuning cannot break support
-  proofs.
+  uniformity (`Model.IsUniform`), expected choice-cost bounds (`Model.IsCostBounded`), and
+  worst-case choice-cost bounds (`Model.IsMaxCostBounded`) once in Lean's kernel (zero `sorry`,
+  zero Mathlib). Because `Model.support_frequencyTuned_eq_oneOf` and `Model.support_swarmWith` hold
+  for every `Tuning` schedule, runtime tuning cannot break support proofs.
 
 ```lean
 tuning_schema ExprTuning where

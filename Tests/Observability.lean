@@ -321,12 +321,126 @@ def run : IO Unit := do
 
   -- Verify worker-branch observations fold back into the root campaign report.
   let branchObs ← check "concurrent branch labels" (do
-    let _ ← Property.Branch.concurrently (label "left-branch") (label "right-branch")
+    let _ ← Property.Branch.concurrently (do label "left-branch"; featureNat "left-v" 1)
+      (do label "right-branch"; featureNat "right-v" 2)
     pure ()
-  ) { settings with maxExamples := 10 }
+  ) { settings with maxExamples := 10, showStatistics := true }
   require branchObs.isSuccess branchObs.render
   require (branchObs.labels.any (·.name == "left-branch") && branchObs.labels.any (·.name == "right-branch"))
     s!"Concurrent branch labels did not fold: {reprStr branchObs.labels}"
+
+  -- 7. Native libhegel event/statistics forwarding (`hegel_event`, `hegel_event_value`, `showStatistics`).
+  let nativeStatsRep ← check "native statistics output" (do
+    let n ← forAll! (Gen.nat 0 10)
+    classify (n % 2 == 0) "native-even"
+    classify (n % 2 != 0) "native-odd"
+    featureNat "native-n" n
+    featureText "native-cat" (if n < 5 then "lo" else "hi")
+    -- Embedded NULs and non-finite floats must never abort a property via native event forwarding.
+    label "nul\x00label"
+    feature "nul\x00feat" 2.5
+    feature "bad-float" (0.0 / 0.0)
+    feature "bad-inf" (1.0 / 0.0)
+    assertProp! (n ≤ 10)
+  ) { settings with maxExamples := 40, showStatistics := true }
+  require nativeStatsRep.isSuccess nativeStatsRep.render
+  require (nativeStatsRep.engineOutput.contains "Statistics" &&
+    nativeStatsRep.engineOutput.contains "native-even" &&
+    nativeStatsRep.engineOutput.contains "native-n" &&
+    nativeStatsRep.engineOutput.contains "native-cat=")
+    s!"Expected native libhegel statistics in engineOutput, got:\n{nativeStatsRep.engineOutput}"
+  require (nativeStatsRep.labels.any (·.name == "nul\x00label"))
+    "Exact Lean label with embedded NUL was not preserved"
+
+  -- Direct FFI negative controls: embedded NUL and non-finite float must return HEGEL_E_INVALID_ARG (-5).
+  let ffiSession ← (Internal.openSession 5 42 true "" "ffi-event-check" false 4 0).toIO (IO.userError ∘ toString)
+  try
+    (Internal.startRun ffiSession).toIO (IO.userError ∘ toString)
+    require (← (Internal.next ffiSession).toIO (IO.userError ∘ toString)) "Expected active test case"
+    match ← (Internal.event ffiSession "bad\x00label").toBaseIO with
+    | .error e => require (e.code == -5) s!"Expected code -5 for NUL event label, got {reprStr e}"
+    | .ok () => throw (IO.userError "Internal.event accepted embedded NUL")
+    match ← (Internal.eventValue ffiSession 1.0 "bad\x00label").toBaseIO with
+    | .error e => require (e.code == -5) s!"Expected code -5 for NUL eventValue label, got {reprStr e}"
+    | .ok () => throw (IO.userError "Internal.eventValue accepted embedded NUL")
+    for bad in #[0.0 / 0.0, 1.0 / 0.0, -1.0 / 0.0] do
+      match ← (Internal.eventValue ffiSession bad "x").toBaseIO with
+      | .error e => require (e.code == -5) s!"Expected code -5 for non-finite eventValue, got {reprStr e}"
+      | .ok () => throw (IO.userError s!"Internal.eventValue accepted non-finite {bad}")
+    (Internal.complete ffiSession 0 "").toIO (IO.userError ∘ toString)
+  finally
+    (Internal.close ffiSession).toIO (IO.userError ∘ toString)
+
+  -- `checkStrategy` must also keep inner native events out of `Report.engineOutput`.
+  let stratNative ← checkStrategy "strategy native isolation" (Gen.nat 0 10) (fun n => do
+    label "secret-inner-native-event"
+    featureNat "secret-inner-native-feat" n
+    assume (n % 2 == 0)
+  ) 20.0 { settings with maxExamples := 30, showStatistics := true }
+  require stratNative.isSuccess stratNative.render
+  require (!stratNative.engineOutput.contains "secret-inner-native-event" &&
+    !stratNative.engineOutput.contains "secret-inner-native-feat")
+    s!"checkStrategy leaked inner native events into engineOutput:\n{stratNative.engineOutput}"
+  IO.println "ok: observability/native libhegel event/statistics bindings, NUL/NaN safety, and isolation"
+
+  -- 8. Shrink-phase observability isolation: shrink probes must not contaminate generation stats.
+  let shrinkProp : Property Unit := do
+    let n ← forAll! (Gen.nat 0 100)
+    label "seen"
+    cover (n < 5) "small" 1.0
+    featureNat "n" n
+    assertProp! (n < 5)
+  -- Single-failure mode (`reportMultipleFailures := false`): first failure immediately enters shrink.
+  let singleCases ← IO.mkRef (#[] : Array ObservationCase)
+  let singleRep ← checkWithSink "shrink-isolation-single" shrinkProp
+    (some { onCase := fun c => singleCases.modify (·.push c) })
+    { settings with maxExamples := 50, reportMultipleFailures := false }
+  require (singleRep.outcome == .failed) singleRep.render
+  let scs ← singleCases.get
+  let genPassedSingle := (scs.filter fun c => c.status == "passed" && c.howGenerated == "generate").size
+  let shrinkPassedSingle := (scs.filter fun c => c.status == "passed" && c.howGenerated == "shrink").size
+  require (shrinkPassedSingle > 0)
+    s!"Expected passing shrink probes to exercise isolation, got 0 (valid={singleRep.stats.valid})"
+  require (singleRep.stats.valid == genPassedSingle + shrinkPassedSingle)
+    s!"stats.valid contract broken: {singleRep.stats.valid} vs {genPassedSingle} + {shrinkPassedSingle}"
+  if genPassedSingle == 0 then
+    require (singleRep.labels.isEmpty && singleRep.covers.isEmpty && singleRep.features.isEmpty)
+      s!"Shrink probes contaminated empty generation stats: labels={reprStr singleRep.labels}, features={reprStr singleRep.features}"
+  else
+    let some lblS := singleRep.labels.find? (·.name == "seen")
+      | throw (IO.userError "missing 'seen' label in singleRep")
+    require (lblS.count == genPassedSingle && lblS.total == genPassedSingle)
+      s!"Shrink probes contaminated singleRep labels: {reprStr lblS} vs genPassed={genPassedSingle}"
+    let some featS := singleRep.features.find? (·.name == "n")
+      | throw (IO.userError "missing 'n' feature in singleRep")
+    require (featS.count == genPassedSingle)
+      s!"Shrink probes contaminated singleRep features: {reprStr featS} vs genPassed={genPassedSingle}"
+
+  -- Multi-failure mode (`reportMultipleFailures := true`): generation finishes at `maxExamples` valid cases,
+  -- then shrink probes must NOT push feature/label/cover totals above `maxExamples`.
+  let multiCases ← IO.mkRef (#[] : Array ObservationCase)
+  let multiRep ← checkWithSink "shrink-isolation-multi" shrinkProp
+    (some { onCase := fun c => multiCases.modify (·.push c) })
+    { settings with maxExamples := 10, reportMultipleFailures := true }
+  require (multiRep.outcome == .failed) multiRep.render
+  let mcs ← multiCases.get
+  let genPassedMulti := (mcs.filter fun c => c.status == "passed" && c.howGenerated == "generate").size
+  let shrinkPassedMulti := (mcs.filter fun c => c.status == "passed" && c.howGenerated == "shrink").size
+  require (genPassedMulti == 10 && shrinkPassedMulti > 0 && multiRep.stats.valid > 10)
+    s!"Expected 10 gen passes + shrink passes, got gen={genPassedMulti}, shrink={shrinkPassedMulti}, stats.valid={multiRep.stats.valid}"
+  let some lblM := multiRep.labels.find? (·.name == "seen")
+    | throw (IO.userError "missing 'seen' label in multiRep")
+  let some covM := multiRep.covers.find? (·.name == "small")
+    | throw (IO.userError "missing 'small' cover in multiRep")
+  let some featM := multiRep.features.find? (·.name == "n")
+    | throw (IO.userError "missing 'n' feature in multiRep")
+  require (lblM.count == 10 && lblM.total == 10 && covM.total == 10 && featM.count == 10)
+    s!"Shrink probes contaminated multiRep stats: lbl={reprStr lblM}, cov={reprStr covM}, feat={reprStr featM}"
+  -- Replay of failing property containing label/feature must also succeed cleanly.
+  let replayedShrink ← replay multiRep.failures[0]!.blob shrinkProp settings
+  require (replayedShrink.status == .failed) s!"Replay with label/feature failed: {reprStr replayedShrink}"
+  IO.println "ok: observability/shrink-phase isolation (single & multi-failure) and replay with native events"
+
   -- Verify NUL validation on new Settings paths.
   require (!({ observationsDir := some "a\x00b" } : Settings).validate.isOk) "NUL observationsDir"
   require (!({ reportJsonPath := some "a\x00b" } : Settings).validate.isOk) "NUL reportJsonPath"

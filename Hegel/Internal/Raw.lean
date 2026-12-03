@@ -72,6 +72,10 @@ opaque reject (s : @& Session.type) (id : UInt64) : EIO EngineError Unit
 opaque freeCollection (s : @& Session.type) (id : UInt64) : EIO EngineError Unit
 @[extern "lean_hegel_target"]
 opaque target (s : @& Session.type) (score : Float) (label : @& String) : EIO EngineError Unit
+@[extern "lean_hegel_event"]
+opaque event (s : @& Session.type) (label : @& String) : EIO EngineError Unit
+@[extern "lean_hegel_event_value"]
+opaque eventValue (s : @& Session.type) (value : Float) (label : @& String) : EIO EngineError Unit
 
 structure NativePoolEvent where
   kind : Nat

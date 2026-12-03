@@ -46,7 +46,7 @@ def checkStrategy [Repr α] (name : String) (gen : Gen α) (property : α → Pr
   check name (do
     let value ← Property.forAll gen "candidate"
     let outer ← Property.getContext
-    let inner ← Property.Context.new outer.session outer.settings false
+    let inner ← Property.Context.new outer.session outer.settings false false
     let res ← Property.runInContext inner (property value)
     let innerCleanups ← inner.cleanupDiagnostics.get
     unless innerCleanups.isEmpty do

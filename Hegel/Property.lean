@@ -31,6 +31,7 @@ structure Property.Context where
   maxTarget : IO.Ref (Option Float)
   signature : IO.Ref (Option String)
   traceObservations : Bool := false
+  forwardNativeEvents : Bool := true
   scope : Scope := .caseSetup
   depth : Nat := 0
   cloneDepth : Nat := 0
@@ -44,7 +45,7 @@ abbrev Property := PropertyT (EIO Abort)
 namespace Property
 
 def Context.new (session : Internal.Session.type) (settings : Settings := {})
-    (traceObservations : Bool := false) : BaseIO Context := do
+    (traceObservations : Bool := false) (forwardNativeEvents : Bool := true) : BaseIO Context := do
   return {
     session, settings, journal := ← IO.mkRef #[], events := ← IO.mkRef #[],
     poolLabels := ← Std.Mutex.new #[],
@@ -53,7 +54,7 @@ def Context.new (session : Internal.Session.type) (settings : Settings := {})
     labels := ← IO.mkRef #[], covers := ← IO.mkRef #[]
     features := ← IO.mkRef #[], observations := ← IO.mkRef #[]
     maxTarget := ← IO.mkRef none, signature := ← IO.mkRef none
-    traceObservations }
+    traceObservations, forwardNativeEvents }
 
 def getContext : Property Context := read
 

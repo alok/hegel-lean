@@ -41,7 +41,7 @@ def checkDepth (context : Context) : EIO Abort Unit := do
     throw (.error "Maximum property clone depth exceeded")
 
 def childContext (parent : Context) (session : Internal.Session.type) : BaseIO Context := do
-  let child ← Context.new session parent.settings parent.traceObservations
+  let child ← Context.new session parent.settings parent.traceObservations parent.forwardNativeEvents
   child.signature.set (← parent.signature.get)
   return { child with
     cloneDepth := parent.cloneDepth + 1

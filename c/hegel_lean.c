@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <float.h>
+#include <math.h>
 
 typedef struct collection_entry {
     uint64_t id;
@@ -386,6 +387,17 @@ LEAN_EXPORT lean_obj_res lean_hegel_target(b_lean_obj_arg handle, double score,
     b_lean_obj_arg label) {
     CASE(); CSTRING(label);
     CHECK(hegel_target(s->ctx, s->tc, score, lean_string_cstr(label))); return unit_ok();
+}
+LEAN_EXPORT lean_obj_res lean_hegel_event(b_lean_obj_arg handle, b_lean_obj_arg label) {
+    CASE(); CSTRING(label);
+    CHECK(hegel_event(s->ctx, s->tc, lean_string_cstr(label))); return unit_ok();
+}
+LEAN_EXPORT lean_obj_res lean_hegel_event_value(b_lean_obj_arg handle, double value,
+    b_lean_obj_arg label) {
+    CASE(); CSTRING(label);
+    if (!isfinite(value))
+        return error_value(HEGEL_E_INVALID_ARG, "Non-finite value in hegel_event_value");
+    CHECK(hegel_event_value(s->ctx, s->tc, value, lean_string_cstr(label))); return unit_ok();
 }
 
 static pthread_once_t strict_panic_once = PTHREAD_ONCE_INIT;

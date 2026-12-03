@@ -357,6 +357,7 @@ def checkWithSink (name : String) (property : Property Unit)
       let hasShrink := settings.phases.contains .shrink
       let mut evaluations := 0
       let mut stats : Stats := {}
+      let mut genValid := 0
       let mut observations : Array CaseResult := #[]
       let mut sawFailure := false
       let mut inShrink := false
@@ -374,37 +375,39 @@ def checkWithSink (name : String) (property : Property Unit)
         match result.status with
         | .passed =>
           stats := { stats with valid := stats.valid + 1 }
-          -- Deduplicate labels per passing case so label shares remain in [0%, 100%].
-          let mut seenLabels : Array String := #[]
-          for lbl in result.labels do
-            if !seenLabels.contains lbl then seenLabels := seenLabels.push lbl
-          for (featName, featVal) in result.features do
-            match featVal with
-            | .number x =>
-              if !x.isNaN && !x.isInf then
-                let arr := featureAccum.getD featName #[]
-                featureAccum := featureAccum.insert featName (arr.push x)
-            | .text s =>
-              let tag := s!"{featName}={s}"
-              if !seenLabels.contains tag then seenLabels := seenLabels.push tag
-          for lbl in seenLabels do
-            labelCounts := labelCounts.insert lbl (labelCounts.getD lbl 0 + 1)
-          -- Deduplicate cover declarations per passing case.
-          let mut caseCovers : Array CoverEntry := #[]
-          for entry in result.covers do
-            match caseCovers.findIdx? (·.name == entry.name) with
-            | some idx =>
-              let prev := caseCovers[idx]!
-              caseCovers := caseCovers.set! idx {
-                prev with
-                met := prev.met || entry.met
-                minPercent := max prev.minPercent entry.minPercent
-                required := prev.required || entry.required }
-            | none => caseCovers := caseCovers.push entry
-          for entry in caseCovers do
-            let (hits, minPct, req) := coverAccum.getD entry.name (0, entry.minPercent, entry.required)
-            coverAccum := coverAccum.insert entry.name
-              (hits + (if entry.met then 1 else 0), max minPct entry.minPercent, req || entry.required)
+          if !inShrink then
+            genValid := genValid + 1
+            -- Deduplicate labels per passing generation-phase case so label shares remain in [0%, 100%].
+            let mut seenLabels : Array String := #[]
+            for lbl in result.labels do
+              if !seenLabels.contains lbl then seenLabels := seenLabels.push lbl
+            for (featName, featVal) in result.features do
+              match featVal with
+              | .number x =>
+                if !x.isNaN && !x.isInf then
+                  let arr := featureAccum.getD featName #[]
+                  featureAccum := featureAccum.insert featName (arr.push x)
+              | .text s =>
+                let tag := s!"{featName}={s}"
+                if !seenLabels.contains tag then seenLabels := seenLabels.push tag
+            for lbl in seenLabels do
+              labelCounts := labelCounts.insert lbl (labelCounts.getD lbl 0 + 1)
+            -- Deduplicate cover declarations per passing generation-phase case.
+            let mut caseCovers : Array CoverEntry := #[]
+            for entry in result.covers do
+              match caseCovers.findIdx? (·.name == entry.name) with
+              | some idx =>
+                let prev := caseCovers[idx]!
+                caseCovers := caseCovers.set! idx {
+                  prev with
+                  met := prev.met || entry.met
+                  minPercent := max prev.minPercent entry.minPercent
+                  required := prev.required || entry.required }
+              | none => caseCovers := caseCovers.push entry
+            for entry in caseCovers do
+              let (hits, minPct, req) := coverAccum.getD entry.name (0, entry.minPercent, entry.required)
+              coverAccum := coverAccum.insert entry.name
+                (hits + (if entry.met then 1 else 0), max minPct entry.minPercent, req || entry.required)
         | .discarded => stats := { stats with invalid := stats.invalid + 1 }
         | .overrun => stats := { stats with overruns := stats.overruns + 1 }
         | .failed =>
@@ -412,7 +415,7 @@ def checkWithSink (name : String) (property : Property Unit)
           observations := observations.filter (·.origin != result.origin) |>.push result
         | .error => pure ()
         if hasShrink && sawFailure &&
-            (!settings.reportMultipleFailures || stats.valid >= settings.maxExamples.toNat) then
+            (!settings.reportMultipleFailures || genValid >= settings.maxExamples.toNat) then
           inShrink := true
         if traceObservations then
           let obsCase : ObservationCase := {
@@ -442,7 +445,7 @@ def checkWithSink (name : String) (property : Property Unit)
             cleanupDiagnostics := result.cleanupDiagnostics
             evidence := .skipped .afterCleanupFailure : Failure }] else #[]
           let (labelStats, coverStats, featureSummaries) :=
-            buildObservabilityStats stats.valid labelCounts coverAccum featureAccum
+            buildObservabilityStats genValid labelCounts coverAccum featureAccum
           return ← finalizeReport settings sink? runStartSecs obsLines {
             name, outcome := .error, evaluations, stats, failures
             cleanupDiagnostics := result.cleanupDiagnostics
@@ -451,7 +454,7 @@ def checkWithSink (name : String) (property : Property Unit)
             message := "Resource cleanup failed; campaign stopped before further execution" }
         if result.status == .error then
           let (labelStats, coverStats, featureSummaries) :=
-            buildObservabilityStats stats.valid labelCounts coverAccum featureAccum
+            buildObservabilityStats genValid labelCounts coverAccum featureAccum
           return ← finalizeReport settings sink? runStartSecs obsLines {
             name, outcome := .error, evaluations, stats
             labels := labelStats, covers := coverStats, features := featureSummaries
@@ -531,7 +534,7 @@ def checkWithSink (name : String) (property : Property Unit)
             !(settings.database.map toString |>.getD "").isEmpty then
           .stored (settings.databaseKey.getD name) else .unstored
       let (labelStats, coverStats, featureSummaries) :=
-        buildObservabilityStats stats.valid labelCounts coverAccum featureAccum
+        buildObservabilityStats genValid labelCounts coverAccum featureAccum
       let mut healthWarnings := sinkWarnings
       let mut unmetRequired : Array String := #[]
       if outcome == .passed then

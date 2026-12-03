@@ -17,9 +17,16 @@ First-class observability primitives inspired by Ephyra and OpenPBTStats:
 
 namespace Hegel.Property
 
-/-- Tag the current test case with `name`. Passing-case shares appear in `Report.labels`. -/
+private def sanitizeNativeLabel (name : String) : String :=
+  if name.contains '\x00' then name.replace "\x00" "\\0" else name
+
+/-- Tag the current test case with `name`. Passing-case shares appear in `Report.labels`,
+and are forwarded to `libhegel`'s native `hegel_event` statistics when enabled. -/
 def label (name : String) : Property Unit := do
-  (← getContext).labels.modify (·.push name)
+  let context ← getContext
+  context.labels.modify (·.push name)
+  if context.forwardNativeEvents then
+    draw (Gen.native (Internal.event · (sanitizeNativeLabel name)))
 
 /-- Tag the current test case with `name` when `condition` holds. -/
 def classify (condition : Bool) (name : String) : Property Unit :=
@@ -39,10 +46,14 @@ def cover! (condition : Bool) (name : String) (minPercent : Float := 5.0) : Prop
     else if minPercent > 100.0 then 100.0 else minPercent
   (← getContext).covers.modify (·.push { name, met := condition, minPercent := pct, required := true })
 
-/-- Record a finite numeric feature of the current input (non-finite values are ignored). -/
+/-- Record a finite numeric feature of the current input (non-finite values are ignored).
+Forwarded to `libhegel`'s native `hegel_event_value` statistics when enabled. -/
 def feature (name : String) (value : Float) : Property Unit := do
   if !value.isNaN && !value.isInf then
-    (← getContext).features.modify (·.push (name, .number value))
+    let context ← getContext
+    context.features.modify (·.push (name, .number value))
+    if context.forwardNativeEvents then
+      draw (Gen.native (Internal.eventValue · value (sanitizeNativeLabel name)))
 
 /-- Record a natural-number feature of the current input. -/
 def featureNat (name : String) (value : Nat) : Property Unit :=
@@ -52,9 +63,13 @@ def featureNat (name : String) (value : Nat) : Property Unit :=
 def featureInt (name : String) (value : Int) : Property Unit :=
   feature name (Float.ofInt value)
 
-/-- Record a categorical feature of the current input; also counted as label `name=value`. -/
+/-- Record a categorical feature of the current input; also counted as label `name=value`
+and forwarded to `libhegel`'s native `hegel_event`. -/
 def featureText (name : String) (value : String) : Property Unit := do
-  (← getContext).features.modify (·.push (name, .text value))
+  let context ← getContext
+  context.features.modify (·.push (name, .text value))
+  if context.forwardNativeEvents then
+    draw (Gen.native (Internal.event · (sanitizeNativeLabel s!"{name}={value}")))
 
 /-- Lazily record a trace-only observation. `value` is evaluated only when an observation sink
 or `Settings.observationsDir` is active, adding no cost to ordinary runs. -/

@@ -67,6 +67,16 @@ example [MonadChoice m] (θ : Tuning) : m Nat :=
     | pure 1
     | pure 2
 ''', 'site expects 2 branches, got 3'),
+    ('tuned_choice_computed_arity', '''def computedSite : Tuning.Site := { name := `k, offset := 0, arity := 1 + 2 }
+example [MonadChoice m] (θ : Tuning) : m Nat :=
+  tuned_choice% θ, computedSite, 0 =>
+    | pure 0
+''', 'site expects 3 branches, got 1'),
+    ('tuned_choice_zero_arity', '''def zeroSite : Tuning.Site := { name := `z, offset := 0, arity := 0 }
+example [MonadChoice m] (θ : Tuning) : m Nat :=
+  tuned_choice% θ, zeroSite, 0 =>
+    | pure 0
+''', 'site expects 0 branches, got 1'),
 ]
 with tempfile.TemporaryDirectory(prefix='elaboration-', dir=ROOT / '.lake') as d:
     for name, code, expected in CASES:

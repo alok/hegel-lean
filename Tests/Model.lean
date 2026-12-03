@@ -306,6 +306,59 @@ theorem listOfOps_isCostBounded (maxLen : Nat) :
     (by rw [CostDist.expectedChoices_elements]; decide)
     (CostDist.isCostBounded_elements _ _)
 
+/-- Negative control: a signed (invalid) distribution with negative entry mass cannot satisfy `IsUniform`. -/
+theorem signedDist_not_isUniform :
+    ¬ ({ entries := [(0, (2 : Rat)), (1, (-1 : Rat))] } : Dist Nat).IsUniform := by
+  intro hu
+  have h1 : (0 : Rat) ≤ ({ entries := [(0, (2 : Rat)), (1, (-1 : Rat))] } : Dist Nat).prob 1 := hu.2.1 1
+  have hval : ({ entries := [(0, (2 : Rat)), (1, (-1 : Rat))] } : Dist Nat).prob 1 = (-1 : Rat) := by
+    simp [Dist.prob, Rat.zero_add]
+  rw [hval] at h1
+  exact absurd h1 (by decide)
+
+/-- General swarm sublist completeness: cooperating pair `[inc, inc2]` (excluding suppressor `reset`)
+is provably in the support of `Choice.swarmSubset`. -/
+theorem swarmSubsetOps_pair_reachable :
+    ∃ hp, (Choice.swarmSubset [CounterOp.inc, CounterOp.inc2, CounterOp.reset] (List.cons_ne_nil _ _) : Support _).pred
+      ⟨[CounterOp.inc, CounterOp.inc2], hp⟩ :=
+  support_swarmSubset_sublist _ (List.cons_ne_nil _ _) (List.cons_ne_nil _ _)
+    (List.Sublist.cons_cons _ (List.Sublist.cons_cons _ (List.Sublist.cons _ List.Sublist.slnil)))
+
+/-- Worst-case choice-cost bound (`IsMaxCostBounded`) for `genSwarmOps len`: at most `3 + len` choices. -/
+theorem genSwarmOps_isMaxCostBounded (len : Nat) :
+    IsMaxCostBounded (genSwarmOps len) (3 + len * (1 + 0)) := by
+  unfold genSwarmOps
+  apply CostDist.isMaxCostBounded_swarmReplicateM
+  intro g hg
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at hg
+  rcases hg with rfl | rfl | rfl <;> exact CostDist.isMaxCostBounded_pure _
+
+/-- Expected choice-cost bound for `Choice.swarmList maxLen` over `counterOpBranches`. -/
+theorem swarmListOps_isCostBounded (maxLen : Nat) :
+    IsCostBounded (Choice.swarmList maxLen counterOpBranches (List.cons_ne_nil _ _))
+      ((3 : Rat) + (1 + (maxLen : Rat) * (1 + 0))) := by
+  apply CostDist.isCostBounded_swarmList maxLen (List.cons_ne_nil _ _)
+  · intro g hg
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at hg
+    rcases hg with rfl | rfl | rfl <;> exact CostDist.nonneg_pure _
+  · intro g hg
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at hg
+    rcases hg with rfl | rfl | rfl <;> exact CostDist.totalMass_pure _
+  · intro g hg
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at hg
+    rcases hg with rfl | rfl | rfl <;> exact CostDist.isCostBounded_pure _
+
+-- Verify `tuning_schema` and `tuned_choice%` remain hygienic even if a namespace shadows `Hegel`.
+namespace ShadowHegelHygiene
+def Hegel : Nat := 0
+tuning_schema LocalSchema where
+  | branch => (2, 0), (1, 0)
+def useLocal [MonadChoice m] (θ : _root_.Hegel.Tuning) : m Nat :=
+  tuned_choice% θ, LocalSchema.branch, 0 =>
+    | pure 1
+    | pure 2
+end ShadowHegelHygiene
+
 /-! ## 2. Editor-Time `#genstats` Deterministic Checks (No Native C Engine Required) -/
 
 /--
@@ -488,6 +541,30 @@ info: 'Tests.Model.listOfOps_isCostBounded' depends on axioms: [propext, Classic
 -/
 #guard_msgs in
 #print axioms listOfOps_isCostBounded
+
+/--
+info: 'Tests.Model.swarmSubsetOps_pair_reachable' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms swarmSubsetOps_pair_reachable
+
+/--
+info: 'Tests.Model.genSwarmOps_isMaxCostBounded' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms genSwarmOps_isMaxCostBounded
+
+/--
+info: 'Tests.Model.swarmListOps_isCostBounded' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms swarmListOps_isCostBounded
+
+/--
+info: 'Hegel.Model.CostDist.isCostBounded_of_isMaxCostBounded' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms CostDist.isCostBounded_of_isMaxCostBounded
 
 /-! ## 3. Runtime Verification Suite -/
 

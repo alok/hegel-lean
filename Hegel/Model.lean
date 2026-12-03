@@ -254,7 +254,7 @@ elab "tuned_choice% " θ:term ", " siteStx:term ", " depthStx:term " => " branch
       throwErrorAt siteStx
         "tuned_choice%: site expects {expectedArity} branches, got {branchTerms.size}"
   let listStx ← `([$branchTerms,*])
-  elabTerm (← `(Hegel.Choice.frequencyAt $θ $siteStx $depthStx $listStx (List.cons_ne_nil _ _)))
+  elabTerm (← `(_root_.Hegel.Choice.frequencyAt $θ $siteStx $depthStx $listStx (List.cons_ne_nil _ _)))
     expectedType?
 
 end Syntax
@@ -570,6 +570,76 @@ theorem support_swarmSubset_singleton (xs : List α) (h : xs ≠ []) {x : α} (h
   apply Subtype.ext
   exact hval'.symm
 
+private theorem support_swarmFilterWith_sublist_past_anchor {sub xs : List α} (hsub : List.Sublist sub xs)
+    (anchor idx : Nat) (hlt : anchor < idx) :
+    ∃ res, (Choice.swarmFilterWith anchor idx xs : Support _).pred res ∧ res.val = sub := by
+  induction hsub generalizing idx with
+  | slnil =>
+    exact ⟨⟨[], by simp, fun hle _ => by omega⟩, rfl, rfl⟩
+  | cons x _ ih =>
+    unfold Choice.swarmFilterWith
+    have hne : idx ≠ anchor := by omega
+    obtain ⟨tl, htl, hval⟩ := ih (idx + 1) (by omega)
+    simp only [hne, ↓reduceDIte, support_bind, support_chooseBool, true_and]
+    exact ⟨⟨tl.val, fun y hy => List.mem_cons_of_mem _ (tl.property.1 y hy),
+      fun hle _ => by omega⟩, ⟨false, tl, htl, by simp⟩, hval⟩
+  | cons_cons x _ ih =>
+    unfold Choice.swarmFilterWith
+    have hne : idx ≠ anchor := by omega
+    obtain ⟨tl, htl, hval⟩ := ih (idx + 1) (by omega)
+    simp only [hne, ↓reduceDIte, support_bind, support_chooseBool, true_and]
+    refine ⟨⟨x :: tl.val,
+      fun y hy => by
+        cases hy with
+        | head => exact List.mem_cons_self
+        | tail _ hm => exact List.mem_cons_of_mem _ (tl.property.1 y hm),
+      fun _ _ => List.cons_ne_nil _ _⟩, ⟨true, tl, htl, by simp⟩, by simp [hval]⟩
+
+private theorem support_swarmFilterWith_sublist_nonempty {sub xs : List α} (hsub : List.Sublist sub xs)
+    (hne : sub ≠ []) (idx : Nat) :
+    ∃ anchor res, idx ≤ anchor ∧ anchor < idx + xs.length ∧
+      (Choice.swarmFilterWith anchor idx xs : Support _).pred res ∧ res.val = sub := by
+  induction hsub generalizing idx with
+  | slnil => exact absurd rfl hne
+  | cons x _ ih =>
+    obtain ⟨anchor, tl, hle, hlt, htl, hval⟩ := ih hne (idx + 1)
+    have hidxNe : idx ≠ anchor := by omega
+    refine ⟨anchor,
+      ⟨tl.val, fun y hy => List.mem_cons_of_mem _ (tl.property.1 y hy),
+        fun _ _ => tl.property.2 (by omega) (by omega)⟩,
+      by omega, by simp only [List.length_cons]; omega, ?_, hval⟩
+    unfold Choice.swarmFilterWith
+    simp only [hidxNe, ↓reduceDIte, support_bind, support_chooseBool, true_and]
+    exact ⟨false, tl, htl, by simp⟩
+  | @cons_cons _ _ x htl =>
+    obtain ⟨tlRes, htlRes, hval⟩ := support_swarmFilterWith_sublist_past_anchor htl idx (idx + 1) (by omega)
+    refine ⟨idx,
+      ⟨x :: tlRes.val,
+        fun y hy => by
+          cases hy with
+          | head => exact List.mem_cons_self
+          | tail _ hm => exact List.mem_cons_of_mem _ (tlRes.property.1 y hm),
+        fun _ _ => List.cons_ne_nil _ _⟩,
+      Nat.le_refl idx, by simp only [List.length_cons]; omega, ?_, by simp [hval]⟩
+    unfold Choice.swarmFilterWith
+    simp only [↓reduceDIte, support_bind, support_pure]
+    exact ⟨tlRes, htlRes, rfl⟩
+
+/-- Every nonempty ordered sublist of `xs` is in the support of `Choice.swarmSubset xs h`:
+swarm configurations can enable any nonempty subset of cooperating features while disabling
+every suppressor outside that subset. -/
+theorem support_swarmSubset_sublist (xs : List α) (h : xs ≠ []) {sub : List α}
+    (hne : sub ≠ []) (hsub : List.Sublist sub xs) :
+    ∃ hp, (Choice.swarmSubset xs h : Support _).pred ⟨sub, hp⟩ := by
+  obtain ⟨anchor, res, _, hlt, hres, hval⟩ := support_swarmFilterWith_sublist_nonempty hsub hne 0
+  have hlt' : anchor < xs.length := by simpa using hlt
+  refine ⟨⟨hne, fun y hy => hsub.subset hy⟩, ?_⟩
+  unfold Choice.swarmSubset
+  simp only [support_bind, support_chooseFin, support_pure, true_and]
+  refine ⟨⟨anchor, hlt'⟩, res, hres, ?_⟩
+  apply Subtype.ext
+  exact hval.symm
+
 /-- Support invariance for `Choice.swarmWith`: for any support-monotone combinator `body`, running
 over per-case nonempty swarm subsets preserves the exact support of `body (Choice.oneOf gs h)`. -/
 theorem support_swarmWith (gs : List (Support α)) (h : gs ≠ []) (body : Support α → Support β)
@@ -672,9 +742,11 @@ def isAlmostSure (d : Dist α) : Prop := d.totalMass = 1
 /-- Almost-sure termination predicate (`totalMass = 1`, zero rejection mass). -/
 abbrev IsAlmostSure (d : Dist α) : Prop := d.totalMass = 1
 
-/-- Uniformity predicate: total mass is 1 and every positively-weighted outcome has equal mass. -/
+/-- Uniformity predicate: total mass is 1, every outcome has non-negative probability, and every
+positively-weighted outcome has equal mass. -/
 def IsUniform [BEq α] (d : Dist α) : Prop :=
-  d.totalMass = 1 ∧ ∀ a b, (0 : Rat) < d.prob a → (0 : Rat) < d.prob b → d.prob a = d.prob b
+  d.totalMass = 1 ∧ (∀ a, (0 : Rat) ≤ d.prob a) ∧
+    ∀ a b, (0 : Rat) < d.prob a → (0 : Rat) < d.prob b → d.prob a = d.prob b
 
 /-- Every entry in `d` has non-negative rational mass. -/
 def Nonneg (d : Dist α) : Prop := ∀ e ∈ d.entries, (0 : Rat) ≤ e.2
@@ -1349,6 +1421,10 @@ private theorem prob_eq_expect_indicator [BEq α] (d : Dist α) (target : α) :
     congr 1; funext acc e
     split <;> simp [Rat.mul_one, Rat.mul_zero, Rat.add_zero]
 
+theorem prob_nonneg [BEq α] {d : Dist α} (h : d.Nonneg) (a : α) : (0 : Rat) ≤ d.prob a := by
+  rw [prob_eq_expect_indicator]
+  exact expect_nonneg d _ h (fun x => by split <;> decide)
+
 theorem prob_pure [BEq α] (a target : α) :
     (pure a : Dist α).prob target = if a == target then 1 else 0 := by
   rw [prob_eq_expect_indicator, expect_pure]
@@ -1363,6 +1439,14 @@ theorem prob_map_inj [BEq α] [LawfulBEq α] [BEq β] [LawfulBEq β]
   · subst h; simp
   · have hne : f x ≠ f a := fun heq => h (hinj heq)
     simp [beq_false_of_ne h, beq_false_of_ne hne]
+
+private theorem prob_map_eq_zero_of_no_preimage [BEq α] [BEq β] [LawfulBEq β]
+    (f : α → β) (d : Dist α) (b : β) (hnone : ∀ a, f a ≠ b) :
+    (f <$> d).prob b = 0 := by
+  rw [prob_eq_expect_indicator, expect_map]
+  have hz : d.expect (fun a => if (f a == b) = true then (1 : Rat) else 0) = d.expect (fun _ => 0) :=
+    expect_congr d (fun a => by simp [beq_false_of_ne (hnone a)])
+  rw [hz, expect_const, Rat.mul_zero]
 
 private theorem exists_preimage_of_prob_map_pos [BEq α] [BEq β] [LawfulBEq β]
     (f : α → β) (d : Dist α) (b : β) (hpos : (0 : Rat) < (f <$> d).prob b) :
@@ -1384,7 +1468,7 @@ private theorem exists_preimage_of_prob_map_pos [BEq α] [BEq β] [LawfulBEq β]
         exact ih hpos
 
 theorem isUniform_pure [BEq α] [LawfulBEq α] (a : α) : (pure a : Dist α).IsUniform := by
-  refine ⟨totalMass_pure a, fun x y hx hy => ?_⟩
+  refine ⟨totalMass_pure a, fun x => by rw [prob_pure]; split <;> decide, fun x y hx hy => ?_⟩
   rw [prob_pure] at hx
   rw [prob_pure] at hy
   rw [prob_pure, prob_pure]
@@ -1401,12 +1485,19 @@ theorem isUniform_pure [BEq α] [LawfulBEq α] (a : α) : (pure a : Dist α).IsU
 theorem isUniform_map_inj [BEq α] [LawfulBEq α] [BEq β] [LawfulBEq β]
     (f : α → β) (hinj : Function.Injective f) (d : Dist α) (hu : d.IsUniform) :
     (f <$> d).IsUniform := by
-  refine ⟨(totalMass_map f d).trans hu.1, fun b₁ b₂ h₁ h₂ => ?_⟩
-  obtain ⟨a₁, rfl⟩ := exists_preimage_of_prob_map_pos f d b₁ h₁
-  obtain ⟨a₂, rfl⟩ := exists_preimage_of_prob_map_pos f d b₂ h₂
-  rw [prob_map_inj f hinj d a₁] at h₁ ⊢
-  rw [prob_map_inj f hinj d a₂] at h₂ ⊢
-  exact hu.2 a₁ a₂ h₁ h₂
+  refine ⟨(totalMass_map f d).trans hu.1, fun b => ?_, fun b₁ b₂ h₁ h₂ => ?_⟩
+  · by_cases hpre : ∃ a, f a = b
+    · obtain ⟨a, rfl⟩ := hpre
+      rw [prob_map_inj f hinj d a]
+      exact hu.2.1 a
+    · have hnone : ∀ a, f a ≠ b := fun a ha => hpre ⟨a, ha⟩
+      rw [prob_map_eq_zero_of_no_preimage f d b hnone]
+      exact Rat.le_refl
+  · obtain ⟨a₁, rfl⟩ := exists_preimage_of_prob_map_pos f d b₁ h₁
+    obtain ⟨a₂, rfl⟩ := exists_preimage_of_prob_map_pos f d b₂ h₂
+    rw [prob_map_inj f hinj d a₁] at h₁ ⊢
+    rw [prob_map_inj f hinj d a₂] at h₂ ⊢
+    exact hu.2.2 a₁ a₂ h₁ h₂
 
 theorem isUniform_compress [BEq α] [LawfulBEq α] (d : Dist α) :
     d.compress.IsUniform ↔ d.IsUniform := by
@@ -1477,12 +1568,15 @@ theorem prob_chooseNat (lo hi : Nat) (h : lo ≤ hi) (x : {n : Nat // lo ≤ n �
 
 theorem isUniform_chooseNat (lo hi : Nat) (h : lo ≤ hi) :
     (MonadChoice.chooseNat lo hi h : Dist _).IsUniform := by
-  refine ⟨totalMass_chooseNat lo hi h, fun a b _ _ => ?_⟩
-  rw [prob_chooseNat, prob_chooseNat]
+  refine ⟨totalMass_chooseNat lo hi h, fun a => by
+      rw [prob_chooseNat]; exact Rat.le_of_lt (rat_div_one_pos _),
+    fun a b _ _ => by rw [prob_chooseNat, prob_chooseNat]⟩
 
 theorem isUniform_chooseBool : (Choice.chooseBool : Dist Bool).IsUniform := by
-  refine ⟨totalMass_chooseBool, fun a b _ _ => ?_⟩
-  cases a <;> cases b <;> simp [prob_chooseBool_true, prob_chooseBool_false]
+  refine ⟨totalMass_chooseBool, fun a => by
+      cases a <;> simp only [prob_chooseBool_true, prob_chooseBool_false] <;>
+        exact Rat.le_of_lt (rat_div_one_pos 1),
+    fun a b _ _ => by cases a <;> cases b <;> simp [prob_chooseBool_true, prob_chooseBool_false]⟩
 
 private theorem bind_pure_eq_map (d : Dist α) (f : α → β) :
     (d >>= fun a => pure (f a)) = (f <$> d) := by
@@ -1513,8 +1607,12 @@ theorem prob_chooseFin (n : Nat) (h : 0 < n) (i : Fin n) :
 
 theorem isUniform_chooseFin (n : Nat) (h : 0 < n) :
     (Choice.chooseFin n h : Dist (Fin n)).IsUniform := by
-  refine ⟨totalMass_chooseFin n h, fun a b _ _ => ?_⟩
-  rw [prob_chooseFin, prob_chooseFin]
+  refine ⟨totalMass_chooseFin n h, fun a => by
+      rw [prob_chooseFin]
+      have hn : n = (n - 1) + 1 := by omega
+      rw [hn]
+      exact Rat.le_of_lt (rat_div_one_pos (n - 1)),
+    fun a b _ _ => by rw [prob_chooseFin, prob_chooseFin]⟩
 
 private theorem nodup_getElem_inj {xs : List α} (h : xs.Nodup) {i j : Fin xs.length}
     (heq : xs[i] = xs[j]) : i = j := by
@@ -2257,9 +2355,388 @@ theorem isCostBounded_listOf (maxLen : Nat) {g : CostDist α} (hm : g.totalMass 
     Rat.mul_le_mul_of_nonneg_left hb (rat_natCast_nonneg maxLen)
   exact Rat.le_trans h1 (Rat.add_le_add_left.mpr h2)
 
+theorem isCostBounded_guard (c : Bool) : (Choice.guard c : CostDist Unit).IsCostBounded 0 := by
+  simp [IsCostBounded, expectedChoices_guard]
+
+theorem isCostBounded_optionOf {g : CostDist α} (hm : g.totalMass = 1)
+    (hnn : (0 : Rat) ≤ g.expectedChoices) {B : Rat} (hb : g.IsCostBounded B) :
+    (Choice.optionOf g : CostDist (Option α)).IsCostBounded (1 + B) :=
+  Rat.le_trans (expectedChoices_optionOf_le g hm hnn) (Rat.add_le_add_left.mpr hb)
+
+theorem isCostBounded_frequency {gs : List (Nat × CostDist α)} (h : ∃ p ∈ gs, 0 < p.1)
+    (hm : ∀ p ∈ gs, 0 < p.1 → p.2.totalMass = 1) {B : Rat}
+    (hb : ∀ p ∈ gs, 0 < p.1 → p.2.IsCostBounded B) :
+    (Choice.frequency gs h : CostDist α).IsCostBounded (1 + B) :=
+  expectedChoices_frequency_le gs h hm B hb
+
+theorem nonneg_chooseBool : (Choice.chooseBool : CostDist Bool).Nonneg :=
+  nonneg_bind (nonneg_chooseNat 0 1 (Nat.zero_le 1)) (fun _ => nonneg_pure _)
+
+theorem nonneg_chooseFin (n : Nat) (h : 0 < n) : (Choice.chooseFin n h : CostDist (Fin n)).Nonneg :=
+  nonneg_bind (nonneg_chooseNat 0 (n - 1) (Nat.zero_le _)) (fun _ => nonneg_pure _)
+
+theorem nonneg_swarmFilterWith (anchor idx : Nat) (xs : List α) :
+    (Choice.swarmFilterWith anchor idx xs : CostDist _).Nonneg := by
+  induction xs generalizing idx with
+  | nil => exact nonneg_pure _
+  | cons x rest ih =>
+    unfold Choice.swarmFilterWith
+    by_cases hEq : idx = anchor
+    · simp only [hEq, ↓reduceDIte]
+      exact nonneg_bind (ih (idx + 1)) (fun _ => nonneg_pure _)
+    · simp only [hEq, ↓reduceDIte]
+      exact nonneg_bind nonneg_chooseBool (fun keep =>
+        nonneg_bind (ih (idx + 1)) (fun _ => by split <;> exact nonneg_pure _))
+
+theorem nonneg_swarmSubset (xs : List α) (h : xs ≠ []) :
+    (Choice.swarmSubset xs h : CostDist _).Nonneg := by
+  unfold Choice.swarmSubset
+  exact nonneg_bind (nonneg_chooseFin xs.length (List.length_pos_iff.mpr h))
+    (fun anchor => nonneg_bind (nonneg_swarmFilterWith anchor.val 0 xs) (fun _ => nonneg_pure _))
+
 theorem isCostBounded_swarmSubset (xs : List α) (h : xs ≠ []) :
     (Choice.swarmSubset xs h : CostDist _).IsCostBounded (xs.length : Rat) := by
   simp [IsCostBounded, expectedChoices_swarmSubset]
+
+theorem isCostBounded_swarmWith {gs : List (CostDist α)} (h : gs ≠ [])
+    (body : CostDist α → CostDist β) {B : Rat}
+    (hm : ∀ sub : List (CostDist α), (hne : sub ≠ []) → (∀ g ∈ sub, g ∈ gs) →
+      (body (Choice.oneOf sub hne)).totalMass = 1)
+    (hb : ∀ sub : List (CostDist α), (hne : sub ≠ []) → (∀ g ∈ sub, g ∈ gs) →
+      (body (Choice.oneOf sub hne)).IsCostBounded B) :
+    (Choice.swarmWith gs h body : CostDist β).IsCostBounded ((gs.length : Rat) + B) := by
+  unfold Choice.swarmWith
+  exact isCostBounded_bind (nonneg_swarmSubset gs h) (totalMass_swarmSubset gs h)
+    (fun active => hm active.val active.property.1 active.property.2)
+    (isCostBounded_swarmSubset gs h)
+    (fun active => hb active.val active.property.1 active.property.2)
+
+theorem isCostBounded_swarmOneOf {gs : List (CostDist α)} (h : gs ≠ [])
+    (hm : ∀ g ∈ gs, g.totalMass = 1) {B : Rat} (hb : ∀ g ∈ gs, g.IsCostBounded B) :
+    (Choice.swarmOneOf gs h : CostDist α).IsCostBounded ((gs.length : Rat) + (1 + B)) :=
+  isCostBounded_swarmWith h id
+    (fun _ hne hsub => totalMass_oneOf _ hne (fun g hg => hm g (hsub g hg)))
+    (fun _ hne hsub => isCostBounded_oneOf hne (fun g hg => hm g (hsub g hg)) (fun g hg => hb g (hsub g hg)))
+
+theorem isCostBounded_swarmReplicateM (n : Nat) {gs : List (CostDist α)} (h : gs ≠ [])
+    (hm : ∀ g ∈ gs, g.totalMass = 1) {B : Rat} (hb : ∀ g ∈ gs, g.IsCostBounded B) :
+    (Choice.swarmReplicateM n gs h : CostDist (List α)).IsCostBounded
+      ((gs.length : Rat) + (n : Rat) * (1 + B)) :=
+  isCostBounded_swarmWith h (Choice.replicateM n)
+    (fun _ hne hsub => totalMass_replicateM n _ (totalMass_oneOf _ hne (fun g hg => hm g (hsub g hg))))
+    (fun _ hne hsub => isCostBounded_replicateM n
+      (totalMass_oneOf _ hne (fun g hg => hm g (hsub g hg)))
+      (isCostBounded_oneOf hne (fun g hg => hm g (hsub g hg)) (fun g hg => hb g (hsub g hg))))
+
+theorem nonneg_oneOf {gs : List (CostDist α)} (h : gs ≠ []) (hnn : ∀ g ∈ gs, g.Nonneg) :
+    (Choice.oneOf gs h : CostDist α).Nonneg := by
+  unfold Choice.oneOf Choice.elements
+  intro e he
+  simp only [Bind.bind, pure, Functor.map, List.mem_flatMap, List.mem_map] at he
+  rcases he with ⟨⟨⟨g, c₁⟩, p₁⟩, h1, ⟨⟨b, c₂⟩, p₂⟩, h2, rfl⟩
+  rcases h1 with ⟨⟨⟨idx, c₀⟩, p₀⟩, hidx, ⟨⟨g', c'⟩, q'⟩, hq, hEq1⟩
+  simp only [List.mem_singleton] at hq
+  rcases hq with ⟨⟨⟨g₀, c₀'⟩, q₀⟩, hEq2, hmap⟩
+  cases hEq2
+  cases hmap
+  cases hEq1
+  rcases h2 with ⟨⟨⟨b', c₂'⟩, p₂'⟩, hb, hEq3⟩
+  cases hEq3
+  have hp0 : (0 : Rat) ≤ p₀ := nonneg_chooseFin gs.length (List.length_pos_iff.mpr h) _ hidx
+  have hp2 : (0 : Rat) ≤ p₂' := hnn gs[idx] (List.getElem_mem idx.isLt) _ hb
+  rw [Rat.mul_one]
+  exact Rat.mul_nonneg hp0 hp2
+
+theorem isCostBounded_swarmList (maxLen : Nat) {gs : List (CostDist α)} (h : gs ≠ [])
+    (hnn : ∀ g ∈ gs, g.Nonneg) (hm : ∀ g ∈ gs, g.totalMass = 1) {B : Rat}
+    (hb : ∀ g ∈ gs, g.IsCostBounded B) :
+    (Choice.swarmList maxLen gs h : CostDist (List α)).IsCostBounded
+      ((gs.length : Rat) + (1 + (maxLen : Rat) * (1 + B))) := by
+  refine isCostBounded_swarmWith h (Choice.listOf maxLen)
+    (fun _ hne hsub => totalMass_listOf maxLen _ (totalMass_oneOf _ hne (fun g hg => hm g (hsub g hg))))
+    (fun sub hne hsub => ?_)
+  have h1m : (Choice.oneOf sub hne : CostDist α).totalMass = 1 :=
+    totalMass_oneOf _ hne (fun g hg => hm g (hsub g hg))
+  have h1nn : (Choice.oneOf sub hne : CostDist α).Nonneg :=
+    nonneg_oneOf hne (fun g hg => hnn g (hsub g hg))
+  exact isCostBounded_listOf maxLen h1m (expectedChoices_nonneg h1nn)
+    (isCostBounded_oneOf hne (fun g hg => hm g (hsub g hg)) (fun g hg => hb g (hsub g hg)))
+
+/-! ### Compositional Worst-Case Cost Laws (`maxChoices` and `IsMaxCostBounded`) -/
+
+private theorem foldl_max_le {β : Type} (xs : List β) (f : β → Nat) (init B : Nat) :
+    xs.foldl (fun acc x => max acc (f x)) init ≤ B ↔ init ≤ B ∧ ∀ x ∈ xs, f x ≤ B := by
+  induction xs generalizing init with
+  | nil => simp
+  | cons hd tl ih =>
+    simp only [List.foldl_cons, List.mem_cons]
+    rw [ih (max init (f hd)), Nat.max_le]
+    constructor
+    · rintro ⟨⟨hi, hhd⟩, htl⟩
+      refine ⟨hi, fun x hx => ?_⟩
+      rcases hx with rfl | hm
+      · exact hhd
+      · exact htl x hm
+    · rintro ⟨hi, hall⟩
+      exact ⟨⟨hi, hall hd (Or.inl rfl)⟩, fun x hx => hall x (Or.inr hx)⟩
+
+theorem maxChoices_le_iff {d : CostDist α} {B : Nat} :
+    d.maxChoices ≤ B ↔ ∀ e ∈ d.dist.entries, e.1.2 ≤ B := by
+  unfold maxChoices
+  rw [foldl_max_le]
+  simp
+
+theorem isMaxCostBounded_iff {d : CostDist α} {B : Nat} :
+    d.IsMaxCostBounded B ↔ ∀ e ∈ d.dist.entries, e.1.2 ≤ B :=
+  maxChoices_le_iff
+
+/-- Worst-case choice cost bounds expected choice cost for any non-negative sub-probability distribution
+with `totalMass ≤ 1`. -/
+theorem expectedChoices_le_maxChoices {d : CostDist α} (hnn : d.Nonneg) (hm : d.totalMass ≤ 1) :
+    d.expectedChoices ≤ (d.maxChoices : Rat) := by
+  have hmem : ∀ e ∈ d.dist.entries, (e.1.2 : Rat) ≤ (d.maxChoices : Rat) :=
+    fun e he => rat_natCast_mono (maxChoices_le_iff.mp (Nat.le_refl _) e he)
+  have h1 : d.expectedChoices ≤ d.dist.expect (fun _ => (d.maxChoices : Rat)) := by
+    unfold expectedChoices
+    exact Dist.expect_le_expect_mem d.dist _ _ hnn hmem
+  rw [Dist.expect_const] at h1
+  have h2 : d.dist.totalMass * (d.maxChoices : Rat) ≤ 1 * (d.maxChoices : Rat) :=
+    Rat.mul_le_mul_of_nonneg_right hm (rat_natCast_nonneg d.maxChoices)
+  rw [Rat.one_mul] at h2
+  exact Rat.le_trans h1 h2
+
+/-- Any worst-case choice bound implies the same expected choice bound when `totalMass ≤ 1`. -/
+theorem isCostBounded_of_isMaxCostBounded {d : CostDist α} {B : Nat}
+    (hnn : d.Nonneg) (hm : d.totalMass ≤ 1) (hmax : d.IsMaxCostBounded B) :
+    d.IsCostBounded (B : Rat) :=
+  Rat.le_trans (expectedChoices_le_maxChoices hnn hm) (rat_natCast_mono hmax)
+
+theorem isMaxCostBounded_mono {d : CostDist α} {B₁ B₂ : Nat}
+    (h : d.IsMaxCostBounded B₁) (hle : B₁ ≤ B₂) : d.IsMaxCostBounded B₂ :=
+  Nat.le_trans h hle
+
+theorem isMaxCostBounded_pure (a : α) : (pure a : CostDist α).IsMaxCostBounded 0 := by
+  rw [isMaxCostBounded_iff]
+  intro e he
+  simp only [pure, List.mem_singleton] at he
+  subst he; exact Nat.le_refl 0
+
+theorem isMaxCostBounded_fail : (MonadChoice.fail : CostDist α).IsMaxCostBounded 0 := by
+  rw [isMaxCostBounded_iff]
+  intro e he
+  simp [MonadChoice.fail] at he
+
+theorem isMaxCostBounded_chooseNat (lo hi : Nat) (h : lo ≤ hi) :
+    (MonadChoice.chooseNat lo hi h : CostDist _).IsMaxCostBounded 1 := by
+  rw [isMaxCostBounded_iff]
+  intro e he
+  simp only [MonadChoice.chooseNat, Functor.map, List.mem_map] at he
+  rcases he with ⟨⟨_, _⟩, _, rfl⟩
+  exact Nat.le_refl 1
+
+theorem isMaxCostBounded_map (f : α → β) {d : CostDist α} {B : Nat} (h : d.IsMaxCostBounded B) :
+    (f <$> d).IsMaxCostBounded B := by
+  rw [isMaxCostBounded_iff] at h ⊢
+  intro e he
+  simp only [Functor.map, List.mem_map] at he
+  rcases he with ⟨⟨⟨a, c⟩, p⟩, hm, rfl⟩
+  exact h _ hm
+
+theorem isMaxCostBounded_bind {d : CostDist α} {f : α → CostDist β} {B₁ B₂ : Nat}
+    (hd : d.IsMaxCostBounded B₁) (hf : ∀ a, (f a).IsMaxCostBounded B₂) :
+    (d >>= f).IsMaxCostBounded (B₁ + B₂) := by
+  rw [isMaxCostBounded_iff] at hd ⊢
+  intro e he
+  simp only [Bind.bind, Functor.map, List.mem_flatMap, List.mem_map] at he
+  rcases he with ⟨⟨⟨a, c₁⟩, p₁⟩, h1, ⟨⟨b, c₂⟩, p₂⟩, h2, rfl⟩
+  rcases h2 with ⟨⟨⟨b', c₂'⟩, p₂'⟩, h3, hEq⟩
+  cases hEq
+  exact Nat.add_le_add (hd _ h1) ((isMaxCostBounded_iff.mp (hf a)) _ h3)
+
+theorem isMaxCostBounded_chooseBool : (Choice.chooseBool : CostDist Bool).IsMaxCostBounded 1 := by
+  unfold Choice.chooseBool
+  simpa using isMaxCostBounded_bind (isMaxCostBounded_chooseNat 0 1 (Nat.zero_le 1))
+    (fun _ => isMaxCostBounded_pure _)
+
+theorem isMaxCostBounded_chooseFin (n : Nat) (h : 0 < n) :
+    (Choice.chooseFin n h : CostDist (Fin n)).IsMaxCostBounded 1 := by
+  unfold Choice.chooseFin
+  simpa using isMaxCostBounded_bind (isMaxCostBounded_chooseNat 0 (n - 1) (Nat.zero_le _))
+    (fun _ => isMaxCostBounded_pure _)
+
+theorem isMaxCostBounded_elements (xs : List α) (h : xs ≠ []) :
+    (Choice.elements xs h : CostDist α).IsMaxCostBounded 1 := by
+  unfold Choice.elements
+  simpa using isMaxCostBounded_bind (isMaxCostBounded_chooseFin xs.length (List.length_pos_iff.mpr h))
+    (fun _ => isMaxCostBounded_pure _)
+
+theorem isMaxCostBounded_guard (c : Bool) : (Choice.guard c : CostDist Unit).IsMaxCostBounded 0 := by
+  cases c <;> simp [Choice.guard, isMaxCostBounded_pure, isMaxCostBounded_fail]
+
+theorem isMaxCostBounded_oneOf {gs : List (CostDist α)} (h : gs ≠ [])
+    {B : Nat} (hb : ∀ g ∈ gs, g.IsMaxCostBounded B) :
+    (Choice.oneOf gs h : CostDist α).IsMaxCostBounded (1 + B) := by
+  unfold Choice.oneOf Choice.elements
+  rw [isMaxCostBounded_iff]
+  intro e he
+  simp only [Bind.bind, pure, Functor.map, List.mem_flatMap, List.mem_map] at he
+  rcases he with ⟨⟨⟨g, c₁⟩, p₁⟩, h1, ⟨⟨b, c₂⟩, p₂⟩, h2, rfl⟩
+  rcases h1 with ⟨⟨⟨idx, c₀⟩, p₀⟩, hidx, ⟨⟨g', c'⟩, q'⟩, hq, hEq1⟩
+  simp only [List.mem_singleton] at hq
+  rcases hq with ⟨⟨⟨g₀, c₀'⟩, q₀⟩, hEq2, hmap⟩
+  cases hEq2; cases hmap; cases hEq1
+  rcases h2 with ⟨⟨⟨b', c₂'⟩, p₂'⟩, h3, hEq3⟩
+  cases hEq3
+  have hc0 : c₀ ≤ 1 := isMaxCostBounded_iff.mp (isMaxCostBounded_chooseFin gs.length (List.length_pos_iff.mpr h)) _ hidx
+  have hc2 : c₂' ≤ B := isMaxCostBounded_iff.mp (hb gs[idx] (List.getElem_mem idx.isLt)) _ h3
+  dsimp only
+  omega
+
+private theorem isMaxCostBounded_pickWeighted {gs : List (Nat × CostDist α)} (idx : Nat)
+    (hlt : idx < (gs.map Prod.fst).sum) {B : Nat}
+    (hb : ∀ p ∈ gs, 0 < p.1 → p.2.IsMaxCostBounded B) :
+    (Choice.pickWeighted gs idx).IsMaxCostBounded B := by
+  induction gs generalizing idx with
+  | nil => simp at hlt
+  | cons hd tl ih =>
+    rcases hd with ⟨w, g⟩
+    simp only [List.map_cons, List.sum_cons] at hlt
+    simp only [Choice.pickWeighted]
+    split
+    · rename_i hidx
+      exact hb (w, g) List.mem_cons_self (by omega)
+    · exact ih (idx - w) (by omega) (fun p hp => hb p (List.mem_cons_of_mem _ hp))
+
+theorem isMaxCostBounded_frequency {gs : List (Nat × CostDist α)} (h : ∃ p ∈ gs, 0 < p.1)
+    {B : Nat} (hb : ∀ p ∈ gs, 0 < p.1 → p.2.IsMaxCostBounded B) :
+    (Choice.frequency gs h : CostDist α).IsMaxCostBounded (1 + B) := by
+  have hpos : 0 < (gs.map Prod.fst).sum := Choice.list_sum_weights_pos h
+  unfold Choice.frequency
+  dsimp only
+  exact isMaxCostBounded_bind (isMaxCostBounded_chooseNat 0 ((gs.map Prod.fst).sum - 1) (Nat.zero_le _))
+    (fun idx => isMaxCostBounded_pickWeighted idx.val (by have := idx.property.2; omega) hb)
+
+theorem isMaxCostBounded_frequencyTuned (θ : Tuning) (offset depth : Nat)
+    {gs : List (CostDist α)} (h : gs ≠ []) {B : Nat} (hb : ∀ g ∈ gs, g.IsMaxCostBounded B) :
+    (Choice.frequencyTuned θ offset depth gs h : CostDist α).IsMaxCostBounded (1 + B) := by
+  unfold Choice.frequencyTuned
+  apply isMaxCostBounded_frequency
+  intro p hp _
+  simp only [Choice.tunedBranches, List.mem_map] at hp
+  rcases hp with ⟨⟨g, i⟩, hzip, rfl⟩
+  rw [List.mem_zipIdx_iff_getElem?] at hzip
+  simp only [List.getElem?_eq_some_iff] at hzip
+  obtain ⟨hlt, rfl⟩ := hzip
+  exact hb gs[i] (List.getElem_mem hlt)
+
+theorem isMaxCostBounded_frequencyAt (θ : Tuning) (site : Tuning.Site) (depth : Nat)
+    {gs : List (CostDist α)} (h : gs ≠ []) {B : Nat} (hb : ∀ g ∈ gs, g.IsMaxCostBounded B) :
+    (Choice.frequencyAt θ site depth gs h : CostDist α).IsMaxCostBounded (1 + B) :=
+  isMaxCostBounded_frequencyTuned θ site.offset depth h hb
+
+theorem isMaxCostBounded_optionOf {g : CostDist α} {B : Nat} (hb : g.IsMaxCostBounded B) :
+    (Choice.optionOf g : CostDist (Option α)).IsMaxCostBounded (1 + B) := by
+  unfold Choice.optionOf
+  apply isMaxCostBounded_oneOf
+  intro d hd
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at hd
+  rcases hd with rfl | rfl
+  · exact isMaxCostBounded_mono (isMaxCostBounded_pure none) (Nat.zero_le B)
+  · exact isMaxCostBounded_map some hb
+
+theorem isMaxCostBounded_replicateM (n : Nat) {g : CostDist α} {B : Nat} (hb : g.IsMaxCostBounded B) :
+    (Choice.replicateM n g : CostDist (List α)).IsMaxCostBounded (n * B) := by
+  induction n with
+  | zero => simpa [Choice.replicateM] using isMaxCostBounded_pure ([] : List α)
+  | succ n ih =>
+    simp only [Choice.replicateM]
+    have h1 := isMaxCostBounded_bind hb (fun a =>
+      isMaxCostBounded_bind ih (fun xs => isMaxCostBounded_pure (a :: xs)))
+    refine isMaxCostBounded_mono h1 ?_
+    rw [Nat.add_zero, Nat.succ_mul, Nat.add_comm]
+    exact Nat.le_refl _
+
+theorem isMaxCostBounded_listOf (maxLen : Nat) {g : CostDist α} {B : Nat} (hb : g.IsMaxCostBounded B) :
+    (Choice.listOf maxLen g : CostDist (List α)).IsMaxCostBounded (1 + maxLen * B) := by
+  unfold Choice.listOf
+  exact isMaxCostBounded_bind (isMaxCostBounded_chooseNat 0 maxLen (Nat.zero_le maxLen))
+    (fun len => isMaxCostBounded_mono (isMaxCostBounded_replicateM len.val hb)
+      (Nat.mul_le_mul_right B len.property.2))
+
+theorem isMaxCostBounded_swarmFilterWith (anchor idx : Nat) (xs : List α) :
+    (Choice.swarmFilterWith anchor idx xs : CostDist _).IsMaxCostBounded
+      (if idx ≤ anchor ∧ anchor < idx + xs.length then xs.length - 1 else xs.length) := by
+  induction xs generalizing idx with
+  | nil =>
+    simp only [Choice.swarmFilterWith, List.length_nil, Nat.add_zero]
+    split <;> exact isMaxCostBounded_pure _
+  | cons x rest ih =>
+    unfold Choice.swarmFilterWith
+    by_cases hEq : idx = anchor
+    · subst hEq
+      simp only [↓reduceDIte]
+      have hcond : idx ≤ idx ∧ idx < idx + (x :: rest).length := ⟨Nat.le_refl _, by simp⟩
+      have hnot : ¬ (idx + 1 ≤ idx ∧ idx < idx + 1 + rest.length) := by omega
+      have hih := ih (idx + 1)
+      simp only [hnot, ↓reduceIte] at hih
+      simp only [hcond.1, hcond.2, and_self, ↓reduceIte]
+      simp only [List.length_cons, Nat.add_sub_cancel]
+      exact isMaxCostBounded_mono (isMaxCostBounded_bind hih (fun _ => isMaxCostBounded_pure _)) (by omega)
+    · simp only [hEq, ↓reduceDIte]
+      refine isMaxCostBounded_mono
+        (isMaxCostBounded_bind isMaxCostBounded_chooseBool (fun keep =>
+          isMaxCostBounded_bind (ih (idx + 1)) (fun _ => by
+            cases keep <;> exact isMaxCostBounded_pure _))) ?_
+      rw [Nat.add_zero]
+      split
+      · split
+        · simp only [List.length_cons, Nat.add_sub_cancel]; omega
+        · rename_i h1' h2'; exfalso; apply h2'; simp only [List.length_cons]; omega
+      · split
+        · rename_i h1' h2'; exfalso; apply h1'; simp only [List.length_cons] at h2'; omega
+        · simp only [List.length_cons]; omega
+
+theorem isMaxCostBounded_swarmSubset (xs : List α) (h : xs ≠ []) :
+    (Choice.swarmSubset xs h : CostDist _).IsMaxCostBounded xs.length := by
+  unfold Choice.swarmSubset
+  have hpos : 0 < xs.length := List.length_pos_iff.mpr h
+  refine isMaxCostBounded_mono (B₁ := 1 + (xs.length - 1))
+    (isMaxCostBounded_bind (isMaxCostBounded_chooseFin xs.length hpos) (fun anchor =>
+      isMaxCostBounded_mono (B₂ := xs.length - 1)
+        (isMaxCostBounded_bind (isMaxCostBounded_swarmFilterWith anchor.val 0 xs)
+          (fun _ => isMaxCostBounded_pure _))
+        (by
+          have hcond : 0 ≤ anchor.val ∧ anchor.val < 0 + xs.length := ⟨Nat.zero_le _, by simp [anchor.isLt]⟩
+          simp only [hcond.1, hcond.2, and_self, ↓reduceIte, Nat.add_zero]
+          exact Nat.le_refl _))) (by omega)
+
+theorem isMaxCostBounded_swarmWith {gs : List (CostDist α)} (h : gs ≠ [])
+    (body : CostDist α → CostDist β) {B : Nat}
+    (hb : ∀ sub : List (CostDist α), (hne : sub ≠ []) → (∀ g ∈ sub, g ∈ gs) →
+      (body (Choice.oneOf sub hne)).IsMaxCostBounded B) :
+    (Choice.swarmWith gs h body : CostDist β).IsMaxCostBounded (gs.length + B) := by
+  unfold Choice.swarmWith
+  exact isMaxCostBounded_bind (isMaxCostBounded_swarmSubset gs h)
+    (fun active => hb active.val active.property.1 active.property.2)
+
+theorem isMaxCostBounded_swarmOneOf {gs : List (CostDist α)} (h : gs ≠ [])
+    {B : Nat} (hb : ∀ g ∈ gs, g.IsMaxCostBounded B) :
+    (Choice.swarmOneOf gs h : CostDist α).IsMaxCostBounded (gs.length + (1 + B)) :=
+  isMaxCostBounded_swarmWith h id (fun _ hne hsub =>
+    isMaxCostBounded_oneOf hne (fun g hg => hb g (hsub g hg)))
+
+theorem isMaxCostBounded_swarmReplicateM (n : Nat) {gs : List (CostDist α)} (h : gs ≠ [])
+    {B : Nat} (hb : ∀ g ∈ gs, g.IsMaxCostBounded B) :
+    (Choice.swarmReplicateM n gs h : CostDist (List α)).IsMaxCostBounded (gs.length + n * (1 + B)) :=
+  isMaxCostBounded_swarmWith h (Choice.replicateM n) (fun _ hne hsub =>
+    isMaxCostBounded_replicateM n (isMaxCostBounded_oneOf hne (fun g hg => hb g (hsub g hg))))
+
+theorem isMaxCostBounded_swarmList (maxLen : Nat) {gs : List (CostDist α)} (h : gs ≠ [])
+    {B : Nat} (hb : ∀ g ∈ gs, g.IsMaxCostBounded B) :
+    (Choice.swarmList maxLen gs h : CostDist (List α)).IsMaxCostBounded
+      (gs.length + (1 + maxLen * (1 + B))) :=
+  isMaxCostBounded_swarmWith h (Choice.listOf maxLen) (fun _ hne hsub =>
+    isMaxCostBounded_listOf maxLen (isMaxCostBounded_oneOf hne (fun g hg => hb g (hsub g hg))))
 
 end CostDist
 
@@ -2271,6 +2748,9 @@ abbrev IsUniform [BEq α] (d : Dist α) : Prop := d.IsUniform
 
 /-- Top-level alias for `CostDist.IsCostBounded` (Basalt-style generator cost specification). -/
 abbrev IsCostBounded (d : CostDist α) (bound : Rat) : Prop := d.IsCostBounded bound
+
+/-- Top-level alias for `CostDist.IsMaxCostBounded` (worst-case choice-cost specification). -/
+abbrev IsMaxCostBounded (d : CostDist α) (bound : Nat) : Prop := d.IsMaxCostBounded bound
 
 /-! ## 3. Pure Seeded Editor-Time Statistics Interpreter (`StatGen`) -/
 

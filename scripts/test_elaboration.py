@@ -52,6 +52,21 @@ example : Property Unit := spec_check% polySpec
 ''', 'type parameter'),
     ('spec_check_not_prop', '''example : Property Unit := spec_check% (42 : Nat)
 ''', 'is not a proof of a proposition'),
+    ('tuning_schema_dup', '''tuning_schema DupTuning where
+  | branch => (1, 0), (2, 0)
+  | branch => (3, 0)
+''', 'duplicate site'),
+    ('tuning_schema_reserved', '''tuning_schema ReservedTuning where
+  | schema => (1, 0)
+''', 'is reserved'),
+    ('tuned_choice_arity', '''tuning_schema SmallTuning where
+  | pair => (1, 0), (2, 0)
+example [MonadChoice m] (θ : Tuning) : m Nat :=
+  tuned_choice% θ, SmallTuning.pair, 0 =>
+    | pure 0
+    | pure 1
+    | pure 2
+''', 'site expects 2 branches, got 3'),
 ]
 with tempfile.TemporaryDirectory(prefix='elaboration-', dir=ROOT / '.lake') as d:
     for name, code, expected in CASES:

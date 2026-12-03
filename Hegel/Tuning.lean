@@ -1,5 +1,6 @@
 import Hegel.Gen.Standard
 import Lean.Data.Json
+import Lean.Elab.Command
 
 /-!
 # Runtime-Addressable Generator Weight Schedules (`Tuning`)
@@ -142,4 +143,59 @@ def frequencyTuned (θ : Tuning) (offset depth : Nat) (choices : Array (Gen α))
     frequency weighted
 
 end Gen
+
+namespace Tuning.Syntax
+open Lean Elab Command
+
+syntax tuningSiteDecl := "| " ident " => " term,+
+
+/-- Declaratively define a multi-site `Tuning.Schema`, its initial `Tuning` schedule, and one
+typed `Tuning.Site` constant per branch site with automatically computed contiguous offsets.
+
+```lean
+tuning_schema ArithTuning where
+  | kind => (10, 0), (1, 0), (1, 0)
+  | binop => (10, 0), (1, 0)
+```
+
+Generates `ArithTuning.schema : Hegel.Tuning.Schema`, `ArithTuning.initial : Hegel.Tuning`,
+`ArithTuning.kind : Hegel.Tuning.Site`, and `ArithTuning.binop : Hegel.Tuning.Site`.
+-/
+syntax (name := tuningSchemaCmd) "tuning_schema " ident " where " tuningSiteDecl+ : command
+
+elab_rules : command
+  | `(tuning_schema $schemaId:ident where $decls:tuningSiteDecl*) => do
+    let schemaName := schemaId.getId
+    let mut seen : Array Name := #[]
+    let mut offset : Nat := 0
+    let mut siteRefs : Array Term := #[]
+    let mut allSchedules : Array Term := #[]
+    for decl in decls do
+      match decl with
+      | `(tuningSiteDecl| | $siteId:ident => $entries:term,*) =>
+        let siteName := siteId.getId.eraseMacroScopes
+        if siteName == `schema || siteName == `initial then
+          throwErrorAt siteId "tuning_schema: site name '{siteName}' is reserved"
+        if seen.contains siteName then
+          throwErrorAt siteId "tuning_schema: duplicate site '{siteName}'"
+        seen := seen.push siteName
+        let entryTerms : Array Term := entries.getElems
+        let arity := entryTerms.size
+        let holeLits : Array Term := (Array.range arity).map fun i => quote (offset + i)
+        let fullSiteId := mkIdentFrom siteId (schemaName ++ siteName)
+        elabCommand (← `(def $fullSiteId:ident : Hegel.Tuning.Site :=
+          { name := $(quote siteName)
+            offset := $(quote offset)
+            arity := $(quote arity)
+            holes := #[$holeLits,*] }))
+        siteRefs := siteRefs.push fullSiteId
+        allSchedules := allSchedules ++ entryTerms
+        offset := offset + arity
+      | _ => throwUnsupportedSyntax
+    let schemaDefId := mkIdentFrom schemaId (schemaName ++ `schema)
+    let initDefId := mkIdentFrom schemaId (schemaName ++ `initial)
+    elabCommand (← `(def $schemaDefId:ident : Hegel.Tuning.Schema := { sites := #[$siteRefs,*] }))
+    elabCommand (← `(def $initDefId:ident : Hegel.Tuning := { schedules := #[$allSchedules,*] }))
+
+end Tuning.Syntax
 end Hegel

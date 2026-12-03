@@ -217,31 +217,94 @@ def ArithExpr.mulCount : ArithExpr → Nat
   | .add l r => l.mulCount + r.mulCount
   | .mul l r => 1 + l.mulCount + r.mulCount
 
+tuning_schema ArithTuning where
+  | kind => (10, 0), (1, 0), (1, 0)
+  | binop => (10, 0), (1, 0)
+
 def arithSchemaAndInit : Tuning.Schema × Tuning :=
-  Tuning.Schema.ofSites #[
-    (`kind, #[(10, 0), (1, 0), (1, 0)]),
-    (`binop, #[(10, 0), (1, 0)])
-  ]
+  (ArithTuning.schema, ArithTuning.initial)
 
 def genArithExpr [MonadChoice m] (θ : Tuning) : Nat → m ArithExpr :=
-  let kindSite := arithSchemaAndInit.1.site? `kind |>.getD { name := `kind, offset := 0, arity := 3 }
-  let opSite := arithSchemaAndInit.1.site? `binop |>.getD { name := `binop, offset := 3, arity := 2 }
   Choice.boundedFix fun rec d =>
     match d with
     | 0 => do
       let n ← MonadChoice.chooseNat 0 5 (Nat.zero_le 5)
       return .lit n.val
     | k + 1 =>
-      Choice.frequencyAt θ kindSite (k + 1)
-        [ do
+      tuned_choice% θ, ArithTuning.kind, (k + 1) =>
+        | do
             let n ← MonadChoice.chooseNat 0 5 (Nat.zero_le 5)
             return .lit n.val
-        , ArithExpr.neg <$> rec k
-        , do
+        | ArithExpr.neg <$> rec k
+        | do
             let l ← rec (k - 1)
             let r ← rec k
-            Choice.frequencyAt θ opSite (k + 1) [pure (.add l r), pure (.mul l r)] (by simp) ]
-        (by simp)
+            tuned_choice% θ, ArithTuning.binop, (k + 1) =>
+              | pure (.add l r)
+              | pure (.mul l r)
+
+/--
+error: tuned_choice%: site expects 3 branches, got 2
+-/
+#guard_msgs in
+example [MonadChoice m] (θ : Tuning) : m Nat :=
+  tuned_choice% θ, ArithTuning.kind, 1 =>
+    | pure 0
+    | pure 1
+
+/-! ### Swarm Testing Workload + Kernel-Checked Soundness, Completeness, Mass, Uniformity, Cost -/
+
+inductive CounterOp where
+  | inc
+  | inc2
+  | reset
+  deriving Repr, DecidableEq, Inhabited
+
+def evalCounterOps (ops : List CounterOp) : Nat :=
+  ops.foldl (fun acc op => match op with | .inc => acc + 1 | .inc2 => acc + 2 | .reset => 0) 0
+
+abbrev counterOpBranches [MonadChoice m] : List (m CounterOp) :=
+  [pure CounterOp.inc, pure CounterOp.inc2, pure CounterOp.reset]
+
+def genSwarmOps [MonadChoice m] (len : Nat) : m (List CounterOp) :=
+  Choice.swarmReplicateM len counterOpBranches (List.cons_ne_nil _ _)
+
+theorem genSwarmOps_soundAndComplete (len : Nat) :
+    IsSoundAndComplete (genSwarmOps len) (fun ops => ops.length = len) := by
+  intro ops
+  unfold genSwarmOps
+  rw [support_swarmReplicateM, support_replicateM]
+  simp only [support_oneOf, List.mem_cons, List.not_mem_nil, or_false,
+    exists_eq_or_imp, exists_eq_left, support_pure]
+  exact ⟨fun h => h.1, fun h => ⟨h, fun op _ => by cases op <;> simp⟩⟩
+
+theorem genSwarmOps_isAlmostSure (len : Nat) :
+    IsAlmostSure (genSwarmOps len : Dist (List CounterOp)) := by
+  unfold genSwarmOps
+  apply Dist.totalMass_swarmReplicateM
+  intro g hg
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at hg
+  rcases hg with rfl | rfl | rfl <;> exact Dist.totalMass_pure _
+
+theorem counterOpChoices_isUniform :
+    IsUniform (Choice.elements [CounterOp.inc, CounterOp.inc2, CounterOp.reset] (List.cons_ne_nil _ _) : Dist CounterOp) :=
+  Dist.isUniform_elements _ (List.cons_ne_nil _ _) (by simp)
+
+theorem genInterval_isCostBounded (bound : Nat) :
+    IsCostBounded (genInterval bound) 2 := by
+  simp [IsCostBounded, CostDist.IsCostBounded, genInterval_expectedChoices]
+
+theorem swarmSubsetOps_expectedChoices :
+    (Choice.swarmSubset [CounterOp.inc, CounterOp.inc2, CounterOp.reset] (List.cons_ne_nil _ _) : CostDist _).expectedChoices = 3 :=
+  CostDist.expectedChoices_swarmSubset _ (List.cons_ne_nil _ _)
+
+theorem listOfOps_isCostBounded (maxLen : Nat) :
+    IsCostBounded (Choice.listOf maxLen (Choice.elements [CounterOp.inc, CounterOp.inc2, CounterOp.reset] (List.cons_ne_nil _ _)))
+      (1 + (maxLen : Rat) * 1) :=
+  CostDist.isCostBounded_listOf maxLen
+    (CostDist.totalMass_elements _ _)
+    (by rw [CostDist.expectedChoices_elements]; decide)
+    (CostDist.isCostBounded_elements _ _)
 
 /-! ## 2. Editor-Time `#genstats` Deterministic Checks (No Native C Engine Required) -/
 
@@ -370,6 +433,36 @@ info: 'Hegel.Model.CostDist.expectedChoices_bind' depends on axioms: [propext, C
 -/
 #guard_msgs in
 #print axioms CostDist.expectedChoices_bind
+
+/--
+info: 'Tests.Model.genSwarmOps_soundAndComplete' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms genSwarmOps_soundAndComplete
+
+/--
+info: 'Tests.Model.genSwarmOps_isAlmostSure' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms genSwarmOps_isAlmostSure
+
+/--
+info: 'Tests.Model.counterOpChoices_isUniform' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms counterOpChoices_isUniform
+
+/--
+info: 'Tests.Model.swarmSubsetOps_expectedChoices' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms swarmSubsetOps_expectedChoices
+
+/--
+info: 'Tests.Model.listOfOps_isCostBounded' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms listOfOps_isCostBounded
 
 /-! ## 3. Runtime Verification Suite -/
 
@@ -528,5 +621,29 @@ def run : IO Unit := do
   require ((schemaJson.getObjValAs? (Array Lean.Json) "sites").toOption.map (·.size) == some 2)
     "Schema.toJson site count mismatch"
   IO.println s!"ok: model/Tuning Schema, boundedFix laziness, and multi-site hillClimbTuning ({arithTuned.initialScore} -> {arithTuned.bestScore})"
+
+  -- G. Swarm Testing: breaks suppressor (`reset`) to reach deep state and shrinks the active feature mask.
+  let swarmProp : Property Unit := do
+    let ops ← Property.forAll (genSwarmOps 14 : Gen (List CounterOp)) "ops"
+    assertProp! (evalCounterOps ops < 18)
+  let swarmRep ← check "swarm testing suppresses reset and shrinks" swarmProp
+    { settings with maxExamples := 80 }
+  require (swarmRep.outcome == .failed && !swarmRep.failures.isEmpty)
+    s!"Swarm testing failed to trigger deep counter bug: {swarmRep.render}"
+  let swarmReplay ← replay swarmRep.failures[0]!.blob swarmProp settings
+  require (swarmReplay.status == .failed && swarmReplay.annotations == swarmRep.failures[0]!.annotations)
+    s!"Swarm counterexample replay diverged: {reprStr swarmReplay}"
+  -- Verify `swarmWithTuned` runs natively and preserves `Dist.totalMass = 1`.
+  let tunedSwarmDist : Dist (List CounterOp) :=
+    Choice.swarmWithTuned (Tuning.ofWeights #[1, 2, 1]) 0 0 counterOpBranches (List.cons_ne_nil _ _)
+      (Choice.replicateM 2)
+  require (tunedSwarmDist.totalMass == 1) s!"swarmWithTuned totalMass != 1: {reprStr tunedSwarmDist.totalMass}"
+  let tunedSwarmSamples ← samples 20
+    (Choice.swarmWithTuned (Tuning.ofWeights #[1, 2, 1]) 0 0 counterOpBranches (List.cons_ne_nil _ _)
+      (Choice.listOf 4) : Gen (List CounterOp))
+    settings
+  require (!tunedSwarmSamples.isEmpty && tunedSwarmSamples.all (·.length ≤ 4))
+    "swarmWithTuned native sampling failed"
+  IO.println "ok: model/Swarm Testing suppressor reachability, shrinking, replay, and swarmWithTuned"
 
 end Tests.Model

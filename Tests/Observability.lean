@@ -199,9 +199,56 @@ def run : IO Unit := do
     | throw (IO.userError "Missing features object in OpenPBTStats test_case")
   require ((firstFeatures.getObjValAs? Bool "cover:high").toOption.isSome)
     s!"Expected boolean cover:high feature in OpenPBTStats, got {firstFeatures.compress}"
+  let some firstArgs := (firstJson.getObjVal? "arguments").toOption
+    | throw (IO.userError s!"Missing arguments object in OpenPBTStats test_case: {firstJson.compress}")
+  require ((firstArgs.getObjValAs? String "arg1").toOption.isSome)
+    s!"Expected arg1 in OpenPBTStats arguments, got {firstArgs.compress}"
+  require ((firstJson.getObjVal? "coverage").toOption == some Lean.Json.null)
+    s!"Expected coverage: null in OpenPBTStats test_case: {firstJson.compress}"
   let lastJson ← IO.ofExcept (Lean.Json.parse obsLines.getLast!)
   require ((lastJson.getObjValAs? String "type").toOption == some "info")
     "Trailing OpenPBTStats record must have type=info"
+  -- Verify labeled draws, duplicate labels, and strings containing " = " in OpenPBTStats `arguments`.
+  let argCases ← IO.mkRef (#[] : Array ObservationCase)
+  let argRep ← checkWithSink "obs/arguments-detail" (do
+    let _ ← forAll (pure (42 : Nat)) "x"
+    let _ ← forAll (pure "a = b") "msg"
+    let _ ← forAll (pure (1 : Nat)) "value"
+    let _ ← forAll (pure (2 : Nat)) "value"
+    let _ ← forAll! (pure "c = d")
+    pure ()
+  ) (some { onCase := fun c => argCases.modify (·.push c) }) { settings with maxExamples := 3 }
+  require argRep.isSuccess argRep.render
+  let acs ← argCases.get
+  require (!acs.isEmpty) "Expected captured argument cases"
+  let expectedArgs : Array (String × String) :=
+    #[("x", "42"), ("msg", "\"a = b\""), ("value", "1"), ("value_2", "2"), ("arg5", "\"c = d\"")]
+  require (acs[0]!.arguments == expectedArgs)
+    s!"Unexpected extracted arguments: {reprStr acs[0]!.arguments} vs {reprStr expectedArgs}"
+  let argJson := Telemetry.observationCaseToOpenPBTStatsJson 1700000001.0 acs[0]!
+  let some parsedArgObj := (argJson.getObjVal? "arguments").toOption
+    | throw (IO.userError "Missing arguments object in argJson")
+  require ((parsedArgObj.getObjValAs? String "msg").toOption == some "\"a = b\"" &&
+    (parsedArgObj.getObjValAs? String "value_2").toOption == some "2" &&
+    (parsedArgObj.getObjValAs? String "arg5").toOption == some "\"c = d\"")
+    s!"Serialized arguments mismatch: {parsedArgObj.compress}"
+
+  -- Verify collision-resistant, deterministic `Telemetry.safeFileName`.
+  let longPrefix := String.ofList (List.replicate 130 'x')
+  let distinctPropNames : Array String := #[
+    "a/b", "a:b", "a_b", "a b",
+    longPrefix ++ "1", longPrefix ++ "2",
+    "α", "β",
+    "", ".", "..", "property"
+  ]
+  let safeNames := distinctPropNames.map Telemetry.safeFileName
+  require (safeNames.toList.eraseDups.length == distinctPropNames.size)
+    s!"safeFileName collision detected: {reprStr (distinctPropNames.zip safeNames)}"
+  for fn in safeNames do
+    require (fn.endsWith ".jsonl" && !fn.contains '/' && !fn.contains '\x00' && fn.length <= 130)
+      s!"Unsafe filename generated: {fn.quote}"
+  require (Telemetry.safeFileName "obs/test:case" == Telemetry.safeFileName "obs/test:case")
+    "safeFileName is not deterministic"
   -- Verify Report.toJson and reportJsonPath.
   let reportLines := ((← IO.FS.readFile reportJsonFile).splitOn "\n").filter (!·.isEmpty)
   require (reportLines.length == 1) s!"Expected 1 report JSON line, got {reportLines.length}"

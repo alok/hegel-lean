@@ -423,6 +423,7 @@ def checkWithSink (name : String) (property : Property Unit)
             status := caseStatusOpenPBTStats result.status
             statusReason := if result.status == .failed || result.status == .error then result.message else ""
             representation := String.intercalate ", " result.annotations.toList
+            arguments := Telemetry.extractArguments result.notes
             howGenerated := caseHowGenerated
             labels := result.labels
             covers := result.covers

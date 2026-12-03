@@ -240,6 +240,7 @@ structure ObservationCase where
   status : String
   statusReason : String := ""
   representation : String := ""
+  arguments : Array (String × String) := #[]
   howGenerated : String := "generate"
   labels : Array String := #[]
   covers : Array CoverEntry := #[]

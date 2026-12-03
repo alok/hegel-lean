@@ -64,13 +64,62 @@ def summarizeFeature (name : String) (values : Array Float) : FeatureSummary :=
     max := sorted[count - 1]?.getD 0.0
     mean := if count == 0 then 0.0 else sum / count.toFloat }
 
-/-- Sanitize a property name into a safe single filename component (`<safe>.jsonl`). -/
+private def fnv1a64 (bytes : ByteArray) : UInt64 :=
+  bytes.data.foldl (init := 14695981039346656037) fun h b =>
+    (h ^^^ b.toUInt64) * 1099511628211
+
+private def hex64 (v : UInt64) : String := Id.run do
+  let digits : Array Char := #['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+  let mut chars : List Char := []
+  let mut x := v
+  for _ in [:16] do
+    chars := digits[(x &&& 0xf).toNat]! :: chars
+    x := x >>> 4
+  return String.ofList chars
+
+/-- Sanitize a property name into a deterministic, collision-resistant single filename component
+(`<prefix>-<fnv1a64>.jsonl`). The 64-bit FNV-1a hash over the exact UTF-8 bytes prevents silent
+collisions from punctuation normalization, Unicode mapping, or prefix truncation. -/
 def safeFileName (property : String) : String :=
   let chars := property.toList.map fun c =>
     if c.isAlphanum || c == '-' || c == '_' then c else '_'
-  let cleaned := String.ofList (chars.take 120)
+  let cleaned := String.ofList (chars.take 100)
   let stem := if cleaned.isEmpty || cleaned == "." || cleaned == ".." then "property" else cleaned
-  stem ++ ".jsonl"
+  s!"{stem}-{hex64 (fnv1a64 property.toUTF8)}.jsonl"
+
+private def splitFirstEq (s : String) : Option (String × String) :=
+  match s.splitOn " = " with
+  | head :: tail :: rest =>
+    if head.isEmpty then none
+    else some (head, String.intercalate " = " (tail :: rest))
+  | _ => none
+
+/-- Extract structured `(name, renderedValue)` argument bindings from drawn journal notes.
+Labeled draws (`Property.forAll`) retain their label, source-tagged draws (`forAll!`, `property%`,
+`spec_check%`) use positional names (`arg1`, `arg2`, ...), and duplicate keys are disambiguated
+deterministically. -/
+def extractArguments (notes : Array Note) : Array (String × String) := Id.run do
+  let mut out : Array (String × String) := #[]
+  let mut usedKeys : Array String := #[]
+  let mut drawIdx : Nat := 0
+  for note in notes do
+    if note.isDrawn then
+      drawIdx := drawIdx + 1
+      let (baseKey, value) :=
+        if note.source.isNone then
+          match splitFirstEq note.text with
+          | some (lbl, val) => (lbl, val)
+          | none => (s!"arg{drawIdx}", note.text)
+        else
+          (s!"arg{drawIdx}", note.text)
+      let mut key := baseKey
+      let mut suffix := 2
+      while usedKeys.contains key do
+        key := s!"{baseKey}_{suffix}"
+        suffix := suffix + 1
+      usedKeys := usedKeys.push key
+      out := out.push (key, value)
+  return out
 
 def labelStatToJson (s : LabelStat) : Json :=
   Json.mkObj [
@@ -124,6 +173,7 @@ def observationCaseToOpenPBTStatsJson (runStartSecs : Float) (c : ObservationCas
     featureFields := featureFields.push (s!"cover:{cov.name}", Json.bool cov.met)
   if let some score := c.score then
     featureFields := featureFields.push ("target", floatToJson score)
+  let argFields := c.arguments.toList.map fun (k, v) => (k, Json.str v)
   let obsFields := c.observations.toList.map fun (name, val) => (name, featureValueToJson val)
   let seedJson := match c.seed with
     | some s => Json.num s.toNat
@@ -135,7 +185,9 @@ def observationCaseToOpenPBTStatsJson (runStartSecs : Float) (c : ObservationCas
     ("status", Json.str c.status),
     ("status_reason", Json.str c.statusReason),
     ("representation", Json.str c.representation),
+    ("arguments", Json.mkObj argFields),
     ("how_generated", Json.str c.howGenerated),
+    ("coverage", Json.null),
     ("features", Json.mkObj featureFields.toList),
     ("observations", Json.mkObj obsFields),
     ("timing", Json.mkObj [("execute:test", floatToJson (c.elapsedNanos.toFloat / 1000000000.0))]),

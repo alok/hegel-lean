@@ -12,3 +12,7 @@ import Hegel.Replay
 import Hegel.Deriving
 import Hegel.Testing
 import Hegel.SpecCheck
+import Hegel.Tuning
+import Hegel.Model
+import Hegel.GenStats
+import Hegel.Verify

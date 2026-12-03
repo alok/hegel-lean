@@ -1,0 +1,277 @@
+import Hegel
+import Lean.Data.Json
+
+namespace Tests.Model
+open Hegel Hegel.Model Hegel.Choice
+
+/-! ## 1. Worked Polymorphic Generators with Kernel Proofs (0 `sorry`, 0 Mathlib) -/
+
+/-- Polymorphic generator for ordered intervals `(lo, hi)` with `lo ≤ hi ≤ bound`.
+Runs on native `Hegel.Gen` (with shrinking), `Model.Support` (for proofs),
+`Model.Dist` / `Model.CostDist` (for exact probabilities), and `Model.StatGen` (`#genstats`). -/
+def genInterval [MonadChoice m] (bound : Nat) : m (Nat × Nat) := do
+  let lo ← MonadChoice.chooseNat 0 bound (Nat.zero_le bound)
+  let hi ← MonadChoice.chooseNat lo.val bound lo.property.2
+  return (lo.val, hi.val)
+
+theorem genInterval_soundAndComplete (bound : Nat) :
+    IsSoundAndComplete (genInterval bound) (fun p => p.1 ≤ p.2 ∧ p.2 ≤ bound) := by
+  intro ⟨a, b⟩
+  simp only [genInterval, support_bind, support_chooseNat, support_pure, true_and]
+  constructor
+  · rintro ⟨lo, hi, hpair⟩
+    cases hpair
+    exact ⟨hi.property.1, hi.property.2⟩
+  · rintro ⟨hle, hbd⟩
+    refine ⟨⟨a, Nat.zero_le a, Nat.le_trans hle hbd⟩, ⟨b, hle, hbd⟩, rfl⟩
+
+theorem genInterval_totalMass (bound : Nat) :
+    (genInterval bound : Dist (Nat × Nat)).totalMass = 1 := by
+  unfold genInterval
+  rw [Dist.totalMass_bind _ _ (fun _ =>
+    Dist.totalMass_bind _ _ (fun _ => Dist.totalMass_pure _) |>.trans (Dist.totalMass_chooseNat _ _ _))]
+  exact Dist.totalMass_chooseNat 0 bound (Nat.zero_le bound)
+
+/-- Binary search tree with natural-number keys. -/
+inductive BST where
+  | leaf
+  | node (left : BST) (key : Nat) (right : BST)
+  deriving Repr, BEq, Inhabited
+
+def BST.depth : BST → Nat
+  | .leaf => 0
+  | .node l _ r => 1 + max l.depth r.depth
+
+def BST.nodes : BST → Nat
+  | .leaf => 0
+  | .node l _ r => 1 + l.nodes + r.nodes
+
+/-- Strict BST invariant with all keys in `[lo, hi]` (inclusive). -/
+def BST.isBST (lo hi : Nat) : BST → Prop
+  | .leaf => True
+  | .node l k r =>
+    lo ≤ k ∧ k ≤ hi ∧
+    (0 < k → l.isBST lo (k - 1)) ∧ (k = 0 → l = .leaf) ∧
+    r.isBST (k + 1) hi
+
+def BST.checkBST (lo hi : Nat) : BST → Bool
+  | .leaf => true
+  | .node l k r =>
+    decide (lo ≤ k ∧ k ≤ hi) &&
+    (if k == 0 then l == .leaf else l.checkBST lo (k - 1)) &&
+    r.checkBST (k + 1) hi
+
+/-- Runtime-tunable BST generator written ONCE polymorphically over `[MonadChoice m]`.
+Uses `Choice.frequencyTuned` so an agentic loop can adjust branch weights without breaking
+the soundness and completeness theorem below. -/
+def genBST [MonadChoice m] (θ : Tuning) : Nat → Nat → Nat → m BST
+  | 0, _, _ => pure .leaf
+  | d + 1, lo, hi =>
+    if h : lo ≤ hi then
+      Choice.frequencyTuned θ 0 (d + 1)
+        [ pure .leaf
+        , do
+            let k ← MonadChoice.chooseNat lo hi h
+            let l ← if k.val == 0 then pure .leaf else genBST θ d lo (k.val - 1)
+            let r ← genBST θ d (k.val + 1) hi
+            return .node l k.val r ]
+        (List.cons_ne_nil _ _)
+    else
+      pure .leaf
+
+/-- Kernel-checked soundness and completeness of `genBST`, holding for EVERY runtime `Tuning` `θ`. -/
+theorem genBST_soundAndComplete (θ : Tuning) (depth lo hi : Nat) :
+    IsSoundAndComplete (genBST θ depth lo hi) (fun t => t.isBST lo hi ∧ t.depth ≤ depth) := by
+  induction depth generalizing lo hi with
+  | zero =>
+    intro t
+    cases t <;> simp [genBST, BST.isBST, BST.depth]
+  | succ d ih =>
+    intro t
+    unfold genBST
+    split
+    · rename_i hle
+      rw [support_frequencyTuned]
+      simp only [List.mem_cons, List.not_mem_nil, or_false, exists_eq_or_imp, exists_eq_left,
+        support_pure, support_bind, support_chooseNat, true_and]
+      cases t with
+      | leaf =>
+        simp [BST.isBST, BST.depth]
+      | node l k r =>
+        simp only [reduceCtorEq, false_or, BST.isBST, BST.depth]
+        constructor
+        · rintro ⟨⟨kv, hklo, hkhi⟩, hbody⟩
+          by_cases hk0 : kv = 0
+          · subst hk0
+            simp only [beq_self_eq_true, ↓reduceIte, support_bind, support_pure] at hbody
+            rcases hbody with ⟨lv, rfl, rv, hrv, hnode⟩
+            cases hnode
+            have hright := (ih 1 hi r).mp hrv
+            refine ⟨⟨hklo, hkhi, fun hpos => by omega, fun _ => rfl, hright.1⟩, ?_⟩
+            simp [BST.depth]
+            omega
+          · have hbeq : (kv == 0) = false := beq_false_of_ne hk0
+            simp only [hbeq, Bool.false_eq_true, ↓reduceIte, support_bind, support_pure] at hbody
+            rcases hbody with ⟨lv, hlv, rv, hrv, hnode⟩
+            cases hnode
+            have hleft := (ih lo (k - 1) l).mp hlv
+            have hright := (ih (k + 1) hi r).mp hrv
+            refine ⟨⟨hklo, hkhi, fun _ => hleft.1, fun h => absurd h hk0, hright.1⟩, ?_⟩
+            omega
+        · rintro ⟨⟨hklo, hkhi, hlbst, hlzero, hrbst⟩, hdep⟩
+          refine ⟨⟨k, hklo, hkhi⟩, ?_⟩
+          by_cases hk0 : k = 0
+          · subst hk0
+            simp only [beq_self_eq_true, ↓reduceIte, support_bind, support_pure]
+            refine ⟨.leaf, rfl, r, (ih 1 hi r).mpr ⟨hrbst, by omega⟩, ?_⟩
+            rw [hlzero rfl]
+          · have hbeq : (k == 0) = false := beq_false_of_ne hk0
+            simp only [hbeq, Bool.false_eq_true, ↓reduceIte, support_bind, support_pure]
+            exact ⟨l, (ih lo (k - 1) l).mpr ⟨hlbst (by omega), by omega⟩,
+              r, (ih (k + 1) hi r).mpr ⟨hrbst, by omega⟩, rfl⟩
+    · rename_i hnot
+      simp only [support_pure]
+      cases t with
+      | leaf => simp [BST.isBST, BST.depth]
+      | node l k r =>
+        simp only [reduceCtorEq, false_iff, BST.isBST, not_and]
+        intro ⟨hklo, hkhi, _⟩ _
+        omega
+
+/-! ## 2. Editor-Time `#genstats` Deterministic Checks (No Native C Engine Required) -/
+
+/--
+info: #genstats (genBST (Tuning.ofWeights #[1, 3]) 4 0 20) (40 draws)
+  outcomes: 40 ok (100.0%), 0 discarded, 0 out-of-fuel
+  diversity: 30 unique (75.0%)
+  choices:   min=1  p25=1  p50=11  p75=18  p90=20  max=22  mean=10.8
+  size:      min=1  p25=1  p50=11  p75=17  p90=19  max=21  mean=10.3
+  head constructor:
+    node    72.5% (29)
+    leaf    27.5% (11)
+  most common:
+     27.5% (11)  Tests.Model.BST.leaf
+  samples:
+    Tests.Model.BST.node (Tests.Model.BST.node (Tests.Model.BST.node (Tests…
+    Tests.Model.BST.node (Tests.Model.BST.node (Tests.Model.BST.node (Tests…
+    Tests.Model.BST.node (Tests.Model.BST.node (Tests.Model.BST.leaf) 1 (Te…
+-/
+#guard_msgs in
+#genstats (draws := 40) (seed := 7) (genBST (Tuning.ofWeights #[1, 3]) 4 0 20)
+
+/--
+info: 'Tests.Model.genBST_soundAndComplete' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms genBST_soundAndComplete
+
+/--
+info: 'Tests.Model.genInterval_totalMass' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms genInterval_totalMass
+
+/-! ## 3. Runtime Verification Suite -/
+
+private def require (b : Bool) (msg : String) : IO Unit :=
+  unless b do throw (IO.userError msg)
+
+private def settings : Settings :=
+  { seed := some 42, maxExamples := 120, database := none }
+
+def run : IO Unit := do
+  -- A. Exact rational distributions (`Dist` and `CostDist`)
+  let intervalDist : Dist (Nat × Nat) := genInterval 2
+  require (intervalDist.totalMass == 1) s!"Expected totalMass=1, got {reprStr intervalDist.totalMass}"
+  require (intervalDist.prob (0, 0) == 1 / 9) s!"Expected P(0,0)=1/9, got {reprStr (intervalDist.prob (0, 0))}"
+  require (intervalDist.prob (2, 2) == 1 / 3) s!"Expected P(2,2)=1/3, got {reprStr (intervalDist.prob (2, 2))}"
+  require (intervalDist.prob (2, 0) == 0) "Invalid interval must have exact probability 0"
+
+  let intervalCost : CostDist (Nat × Nat) := genInterval 2
+  require (intervalCost.totalMass == 1) "CostDist mass mismatch"
+  require (intervalCost.expectedChoices == 2) s!"Expected 2 choices, got {reprStr intervalCost.expectedChoices}"
+  require (intervalCost.maxChoices == 2) s!"Expected maxChoices=2, got {intervalCost.maxChoices}"
+  IO.println "ok: model/Dist and CostDist exact probabilities and expected choice cost"
+
+  -- B. Same polymorphic `genBST` runs natively on `libhegel`, shrinks, and replays
+  let defaultTuning := Tuning.ofWeights #[1, 4]
+  let bstGen : Gen BST := genBST defaultTuning 4 0 20
+  let bstSound ← checkGenerator "genBST soundness" bstGen (BST.checkBST 0 20)
+    (fun t => #[("nodes", t.nodes.toFloat), ("depth", t.depth.toFloat)]) settings
+  require bstSound.isSuccess bstSound.render
+  require (bstSound.features.any (·.name == "nodes")) "checkGenerator missing nodes feature"
+
+  -- Deliberately false property on `genBST`: shrinks to a minimal 2-node valid BST and replays.
+  let bstFailProp : Property Unit := do
+    let t ← Property.forAll bstGen "tree"
+    assertProp! (t.nodes < 2)
+  let bstFail ← check "genBST shrinks" bstFailProp settings
+  require (bstFail.outcome == .failed && !bstFail.failures.isEmpty) bstFail.render
+  let again ← replay bstFail.failures[0]!.blob bstFailProp settings
+  require (again.status == .failed && again.annotations == bstFail.failures[0]!.annotations)
+    s!"BST replay diverged: {reprStr again}"
+  IO.println "ok: model/polymorphic genBST native execution, shrinking, and replay"
+
+  -- C. Negative control for `checkGenerator`: deliberately buggy generator fails and shrinks.
+  let buggyGen : Gen Nat := Gen.nat 0 50
+  let badReport ← checkGenerator "buggy support" buggyGen (fun n => n < 10)
+    (fun n => #[("n", n.toFloat)]) settings
+  require (badReport.outcome == .failed && !badReport.failures.isEmpty) badReport.render
+  require (badReport.failures[0]!.annotations == #["generated = 10"])
+    s!"Expected shrunk support violation 10, got {badReport.render}"
+  IO.println "ok: model/checkGenerator detects, shrinks, and reports invalid generators"
+
+  -- D. `checkStrategy`: passes healthy strategy (even when property fails), rejects high discards.
+  let goodStrat ← checkStrategy "healthy strategy with buggy property" (Gen.nat 0 20) (fun n => do
+    Property.assume (n % 2 == 0)
+    -- Deliberate property failure must NOT fail the strategy check (it's an in-domain input).
+    assertProp! (n < 5)
+  ) 30.0 settings
+  require goodStrat.isSuccess goodStrat.render
+
+  let sparseStrat ← checkStrategy "sparse strategy rejected" (Gen.nat 0 100) (fun n => do
+    Property.assume (n == 0)
+    assertProp! (n == 0)
+  ) 50.0 settings
+  require (sparseStrat.outcome == .error && sparseStrat.message.contains "Coverage requirement not met")
+    s!"Sparse strategy must be rejected: {sparseStrat.render}"
+  IO.println "ok: model/checkStrategy passes healthy domains and rejects high-discard generators"
+
+  -- E. Pure `StatGen` report and runtime native `genStats` (text + JSON).
+  let pureStats := GenStats.runStatGen (genBST defaultTuning 4 0 20) "genBST"
+    { draws := 100, seed := 7 } (size? := some BST.nodes) (repr? := some GenStats.reprLine)
+    (ctor? := some fun t => match t with | .leaf => "leaf" | .node .. => "node")
+  require (pureStats.succeeded == 100 && pureStats.discarded == 0 && pureStats.outOfFuel == 0)
+    s!"Unexpected pureStats: {pureStats.render}"
+  let pureJson ← IO.ofExcept (Lean.Json.parse pureStats.toJson.compress)
+  require ((pureJson.getObjValAs? Nat "succeeded").toOption == some 100) "pureStats JSON mismatch"
+
+  let nativeStats ← genStats "native genBST" bstGen 100 (size? := some BST.nodes)
+    (category? := some fun t => match t with | .leaf => "leaf" | .node .. => "node") settings
+  require (nativeStats.succeeded > 0 && nativeStats.render.contains "head constructor:")
+    s!"Unexpected nativeStats:\n{nativeStats.render}"
+  let nativeJson ← IO.ofExcept (Lean.Json.parse nativeStats.toJson.compress)
+  require ((nativeJson.getObjValAs? String "label").toOption == some "native genBST")
+    "nativeStats JSON mismatch"
+  IO.println "ok: model/GenStats pure and native summaries and JSON export"
+
+  -- F. `Tuning` JSON round-trip and runtime `hillClimbTuning`.
+  let sched : Tuning := { schedules := #[(10, 0), (1, 0)] }
+  let parsedSched ← IO.ofExcept ((Tuning.fromJson? sched.toJson).mapError IO.userError)
+  require (parsedSched == sched) s!"Tuning JSON round-trip failed: {reprStr parsedSched}"
+
+  -- Start heavily biased toward `.leaf` (10:1) and hill-climb toward larger trees (mean node count).
+  let meanNodes (xs : Array BST) : Float :=
+    if xs.isEmpty then 0.0
+    else (xs.foldl (fun acc (t : BST) => acc + t.nodes) 0).toFloat / xs.size.toFloat
+  let tuned ← hillClimbTuning (fun θ => genBST θ 4 0 20) sched meanNodes
+    (rounds := 3) (drawsPerEval := 60) settings
+  require (tuned.bestScore > tuned.initialScore && tuned.improvements > 0)
+    s!"Expected hillClimbTuning to improve mean nodes: {reprStr tuned}"
+  -- Verify tuned generator STILL passes BST soundness check!
+  let tunedSound ← checkGenerator "tuned genBST soundness" (genBST tuned.best 4 0 20)
+    (BST.checkBST 0 20) (settings := settings)
+  require tunedSound.isSuccess tunedSound.render
+  IO.println s!"ok: model/Tuning JSON and hillClimbTuning ({tuned.initialScore} -> {tuned.bestScore}, {tuned.improvements} improvements)"
+
+end Tests.Model

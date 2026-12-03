@@ -38,13 +38,19 @@ def checkGeneratorProp [Repr α] (name : String) (gen : Gen α) (predicate : α 
 /-- Check how well `gen` matches `property`'s precondition domain.
 Inputs discarded by `property` count against `"in-domain"` coverage; inputs that pass OR trigger
 a property failure both count as in-domain (a real bug in `property` is not a strategy defect).
+The inner property runs in an isolated child context so its labels, features, signatures, and
+finalizers never leak into the strategy report.
 Fails with `Outcome.error` if the in-domain share falls below `minValidPercent`%. -/
 def checkStrategy [Repr α] (name : String) (gen : Gen α) (property : α → Property Unit)
     (minValidPercent : Float := 50.0) (settings : Settings := {}) : IO Report :=
   check name (do
     let value ← Property.forAll gen "candidate"
-    let ctx ← Property.getContext
-    let res ← ((property value) ctx).toBaseIO
+    let outer ← Property.getContext
+    let inner ← Property.Context.new outer.session outer.settings false
+    let res ← Property.runInContext inner (property value)
+    let innerCleanups ← inner.cleanupDiagnostics.get
+    unless innerCleanups.isEmpty do
+      outer.cleanupDiagnostics.modify (· ++ innerCleanups)
     match res with
     | .ok () | .error (.failure _ _) =>
       Property.cover! true "in-domain" minValidPercent

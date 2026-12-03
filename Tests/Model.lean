@@ -221,13 +221,25 @@ def run : IO Unit := do
     s!"Expected shrunk support violation 10, got {badReport.render}"
   IO.println "ok: model/checkGenerator detects, shrinks, and reports invalid generators"
 
-  -- D. `checkStrategy`: passes healthy strategy (even when property fails), rejects high discards.
+  -- D. `checkStrategy`: passes healthy strategy (even when property fails), isolates inner context,
+  -- runs inner finalizers, and rejects high discards.
+  let finalizerRuns ← IO.mkRef (0 : Nat)
   let goodStrat ← checkStrategy "healthy strategy with buggy property" (Gen.nat 0 20) (fun n => do
+    Property.registerFinalizer (finalizerRuns.modify (· + 1))
+    Property.label "inner-label-must-not-leak"
+    Property.featureNat "inner-feature" n
+    Property.signature "inner-sig"
     Property.assume (n % 2 == 0)
     -- Deliberate property failure must NOT fail the strategy check (it's an in-domain input).
     assertProp! (n < 5)
   ) 30.0 settings
   require goodStrat.isSuccess goodStrat.render
+  require (!goodStrat.labels.any (·.name == "inner-label-must-not-leak"))
+    s!"Inner label leaked into checkStrategy report: {reprStr goodStrat.labels}"
+  require (goodStrat.features.isEmpty)
+    s!"Inner feature leaked into checkStrategy report: {reprStr goodStrat.features}"
+  require ((← finalizerRuns.get) == goodStrat.evaluations)
+    s!"Inner finalizers did not run on every evaluation: {← finalizerRuns.get} vs {goodStrat.evaluations}"
 
   let sparseStrat ← checkStrategy "sparse strategy rejected" (Gen.nat 0 100) (fun n => do
     Property.assume (n == 0)
@@ -235,9 +247,18 @@ def run : IO Unit := do
   ) 50.0 settings
   require (sparseStrat.outcome == .error && sparseStrat.message.contains "Coverage requirement not met")
     s!"Sparse strategy must be rejected: {sparseStrat.render}"
-  IO.println "ok: model/checkStrategy passes healthy domains and rejects high-discard generators"
+  IO.println "ok: model/checkStrategy passes healthy domains, isolates inner context, and rejects sparse generators"
 
-  -- E. Pure `StatGen` report and runtime native `genStats` (text + JSON).
+  -- E. Pure `StatGen` report (including 0-draws and 0-fuel edge cases) and runtime native `genStats`.
+  let zeroDraws := GenStats.runStatGen (genInterval 5) "empty" { draws := 0, seed := 0 }
+  require (zeroDraws.succeeded == 0 && zeroDraws.draws == 0 && !zeroDraws.render.isEmpty)
+    "0-draw GenStats failed"
+  let zeroFuel := GenStats.runStatGen (genInterval 5) "starved" { draws := 10, fuel := 0, seed := 0 }
+  require (zeroFuel.succeeded == 0 && zeroFuel.outOfFuel == 10)
+    s!"0-fuel GenStats expected 10 out-of-fuel: {reprStr zeroFuel}"
+  -- Verify huge-magnitude floats render cleanly without integer conversion overflow.
+  require (!(Telemetry.formatFloat1 1.0e100).isEmpty && Telemetry.formatFloat1 (-0.0) == "0.0")
+    "formatFloat1 edge case failed"
   let pureStats := GenStats.runStatGen (genBST defaultTuning 4 0 20) "genBST"
     { draws := 100, seed := 7 } (size? := some BST.nodes) (repr? := some GenStats.reprLine)
     (ctor? := some fun t => match t with | .leaf => "leaf" | .node .. => "node")

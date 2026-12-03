@@ -36,9 +36,11 @@ def formatFloat1 (x : Float) : String :=
   else
     let neg := x < 0.0
     let ax := if neg then -x else x
-    let scaled := (ax * 10.0 + 0.5).toUInt64.toNat
-    let sign := if neg && scaled != 0 then "-" else ""
-    s!"{sign}{scaled / 10}.{scaled % 10}"
+    if ax >= 1.0e15 then toString x
+    else
+      let scaled := (ax * 10.0 + 0.5).toUInt64.toNat
+      let sign := if neg && scaled != 0 then "-" else ""
+      s!"{sign}{scaled / 10}.{scaled % 10}"
 
 /-- Nearest-rank quantile on a non-empty sorted array of finite floats. -/
 def quantile (sorted : Array Float) (pct : Nat) : Float :=

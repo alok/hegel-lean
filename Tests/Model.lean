@@ -32,6 +32,41 @@ theorem genInterval_totalMass (bound : Nat) :
     Dist.totalMass_bind _ _ (fun _ => Dist.totalMass_pure _) |>.trans (Dist.totalMass_chooseNat _ _ _))]
   exact Dist.totalMass_chooseNat 0 bound (Nat.zero_le bound)
 
+/-- Exact symbolic expected choice count of `genInterval` for every `bound : Nat`. -/
+theorem genInterval_expectedChoices (bound : Nat) :
+    (genInterval bound : CostDist (Nat × Nat)).expectedChoices = 2 := by
+  unfold genInterval
+  have hinner : ∀ (lo : {x : Nat // 0 ≤ x ∧ x ≤ bound}),
+      (do
+        let hi ← MonadChoice.chooseNat lo.val bound lo.property.2
+        return (lo.val, hi.val) : CostDist (Nat × Nat)).totalMass = 1 := fun lo => by
+    rw [CostDist.totalMass_bind _ _ (fun _ => CostDist.totalMass_pure _), CostDist.totalMass_chooseNat]
+  rw [CostDist.expectedChoices_bind _ _ hinner, CostDist.expectedChoices_chooseNat]
+  have hstep : ((MonadChoice.chooseNat 0 bound (Nat.zero_le bound) : CostDist _).dropCost).expect
+      (fun lo => (do
+        let hi ← MonadChoice.chooseNat lo.val bound lo.property.2
+        return (lo.val, hi.val) : CostDist (Nat × Nat)).expectedChoices) = 1 := by
+    have h1 : ∀ (lo : {x : Nat // 0 ≤ x ∧ x ≤ bound}),
+        (do
+          let hi ← MonadChoice.chooseNat lo.val bound lo.property.2
+          return (lo.val, hi.val) : CostDist (Nat × Nat)).expectedChoices = 1 := fun lo => by
+      rw [CostDist.expectedChoices_bind _ _ (fun _ => CostDist.totalMass_pure _),
+          CostDist.expectedChoices_chooseNat]
+      have hz : ((MonadChoice.chooseNat lo.val bound lo.property.2 : CostDist _).dropCost).expect
+          (fun hi => (pure (lo.val, hi.val) : CostDist _).expectedChoices) = 0 := by
+        simp only [CostDist.expectedChoices_pure, Dist.expect_const, Rat.mul_zero]
+      rw [hz, Rat.add_zero]
+    have hconst : ((MonadChoice.chooseNat 0 bound (Nat.zero_le bound) : CostDist _).dropCost).expect
+        (fun lo => (do
+          let hi ← MonadChoice.chooseNat lo.val bound lo.property.2
+          return (lo.val, hi.val) : CostDist (Nat × Nat)).expectedChoices) =
+        ((MonadChoice.chooseNat 0 bound (Nat.zero_le bound) : CostDist _).dropCost).expect (fun _ => 1) := by
+      simp only [Dist.expect]
+      congr 1; funext acc e; rw [h1 e.1]
+    rw [hconst, Dist.expect_const, CostDist.totalMass_dropCost, CostDist.totalMass_chooseNat, Rat.one_mul]
+  rw [hstep]
+  simp [Rat.add_def, Rat.normalize]
+
 /-- Binary search tree with natural-number keys. -/
 inductive BST where
   | leaf
@@ -138,6 +173,76 @@ theorem genBST_soundAndComplete (θ : Tuning) (depth lo hi : Nat) :
         intro ⟨hklo, hkhi, _⟩ _
         omega
 
+/-- Kernel-checked almost-sure termination (zero rejection) of `genBST` for EVERY `Tuning` `θ`. -/
+theorem genBST_totalMass (θ : Tuning) (depth lo hi : Nat) :
+    (genBST θ depth lo hi : Dist BST).totalMass = 1 := by
+  induction depth generalizing lo hi with
+  | zero => exact Dist.totalMass_pure .leaf
+  | succ d ih =>
+    unfold genBST
+    split
+    · rename_i hle
+      apply Dist.totalMass_frequencyTuned
+      intro g hg
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hg
+      rcases hg with rfl | rfl
+      · exact Dist.totalMass_pure .leaf
+      · rw [Dist.totalMass_bind (MonadChoice.chooseNat lo hi hle) _ (fun k => by
+          split
+          · rw [Dist.totalMass_bind _ _ (fun _ =>
+              (Dist.totalMass_bind _ _ (fun _ => Dist.totalMass_pure _)).trans (ih (k.val + 1) hi)),
+              Dist.totalMass_pure]
+          · rw [Dist.totalMass_bind _ _ (fun _ =>
+              (Dist.totalMass_bind _ _ (fun _ => Dist.totalMass_pure _)).trans (ih (k.val + 1) hi)),
+              ih lo (k.val - 1)])]
+        exact Dist.totalMass_chooseNat lo hi hle
+    · exact Dist.totalMass_pure .leaf
+
+/-- Multi-site recursive expression AST for testing `Choice.boundedFix` laziness and `Tuning.Schema`. -/
+inductive ArithExpr where
+  | lit (n : Nat)
+  | neg (e : ArithExpr)
+  | add (l r : ArithExpr)
+  | mul (l r : ArithExpr)
+  deriving Repr, BEq, Inhabited
+
+def ArithExpr.size : ArithExpr → Nat
+  | .lit _ => 1
+  | .neg e => 1 + e.size
+  | .add l r | .mul l r => 1 + l.size + r.size
+
+def ArithExpr.mulCount : ArithExpr → Nat
+  | .lit _ => 0
+  | .neg e => e.mulCount
+  | .add l r => l.mulCount + r.mulCount
+  | .mul l r => 1 + l.mulCount + r.mulCount
+
+def arithSchemaAndInit : Tuning.Schema × Tuning :=
+  Tuning.Schema.ofSites #[
+    (`kind, #[(10, 0), (1, 0), (1, 0)]),
+    (`binop, #[(10, 0), (1, 0)])
+  ]
+
+def genArithExpr [MonadChoice m] (θ : Tuning) : Nat → m ArithExpr :=
+  let kindSite := arithSchemaAndInit.1.site? `kind |>.getD { name := `kind, offset := 0, arity := 3 }
+  let opSite := arithSchemaAndInit.1.site? `binop |>.getD { name := `binop, offset := 3, arity := 2 }
+  Choice.boundedFix fun rec d =>
+    match d with
+    | 0 => do
+      let n ← MonadChoice.chooseNat 0 5 (Nat.zero_le 5)
+      return .lit n.val
+    | k + 1 =>
+      Choice.frequencyAt θ kindSite (k + 1)
+        [ do
+            let n ← MonadChoice.chooseNat 0 5 (Nat.zero_le 5)
+            return .lit n.val
+        , ArithExpr.neg <$> rec k
+        , do
+            let l ← rec (k - 1)
+            let r ← rec k
+            Choice.frequencyAt θ opSite (k + 1) [pure (.add l r), pure (.mul l r)] (by simp) ]
+        (by simp)
+
 /-! ## 2. Editor-Time `#genstats` Deterministic Checks (No Native C Engine Required) -/
 
 /--
@@ -242,6 +347,30 @@ info: 'Tests.Model.genInterval_totalMass' depends on axioms: [propext, Classical
 #guard_msgs in
 #print axioms genInterval_totalMass
 
+/--
+info: 'Tests.Model.genBST_totalMass' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms genBST_totalMass
+
+/--
+info: 'Tests.Model.genInterval_expectedChoices' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms genInterval_expectedChoices
+
+/--
+info: 'Hegel.Model.Dist.prob_compress' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms Dist.prob_compress
+
+/--
+info: 'Hegel.Model.CostDist.expectedChoices_bind' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms CostDist.expectedChoices_bind
+
 /-! ## 3. Runtime Verification Suite -/
 
 private def require (b : Bool) (msg : String) : IO Unit :=
@@ -251,18 +380,25 @@ private def settings : Settings :=
   { seed := some 42, maxExamples := 120, database := none }
 
 def run : IO Unit := do
-  -- A. Exact rational distributions (`Dist` and `CostDist`)
+  -- A. Exact rational distributions (`Dist`, `Dist.compress`, and `CostDist`)
   let intervalDist : Dist (Nat × Nat) := genInterval 2
   require (intervalDist.totalMass == 1) s!"Expected totalMass=1, got {reprStr intervalDist.totalMass}"
   require (intervalDist.prob (0, 0) == 1 / 9) s!"Expected P(0,0)=1/9, got {reprStr (intervalDist.prob (0, 0))}"
   require (intervalDist.prob (2, 2) == 1 / 3) s!"Expected P(2,2)=1/3, got {reprStr (intervalDist.prob (2, 2))}"
   require (intervalDist.prob (2, 0) == 0) "Invalid interval must have exact probability 0"
 
+  let bstDist : Dist BST := genBST (Tuning.ofWeights #[1, 2]) 2 0 1
+  let bstCompressed := bstDist.compress
+  require (bstCompressed.entries.length < bstDist.entries.length)
+    s!"Dist.compress did not deduplicate entries: {bstCompressed.entries.length} vs {bstDist.entries.length}"
+  require (bstCompressed.totalMass == 1 && bstCompressed.prob .leaf == bstDist.prob .leaf)
+    "Dist.compress changed totalMass or leaf probability"
+
   let intervalCost : CostDist (Nat × Nat) := genInterval 2
   require (intervalCost.totalMass == 1) "CostDist mass mismatch"
   require (intervalCost.expectedChoices == 2) s!"Expected 2 choices, got {reprStr intervalCost.expectedChoices}"
   require (intervalCost.maxChoices == 2) s!"Expected maxChoices=2, got {intervalCost.maxChoices}"
-  IO.println "ok: model/Dist and CostDist exact probabilities and expected choice cost"
+  IO.println s!"ok: model/Dist, Dist.compress ({bstDist.entries.length} -> {bstCompressed.entries.length} entries), and CostDist"
 
   -- B. Same polymorphic `genBST` runs natively on `libhegel`, shrinks, and replays
   let defaultTuning := Tuning.ofWeights #[1, 4]
@@ -364,6 +500,33 @@ def run : IO Unit := do
   let tunedSound ← checkGenerator "tuned genBST soundness" (genBST tuned.best 4 0 20)
     (BST.checkBST 0 20) (settings := settings)
   require tunedSound.isSuccess tunedSound.render
-  IO.println s!"ok: model/Tuning JSON and hillClimbTuning ({tuned.initialScore} -> {tuned.bestScore}, {tuned.improvements} improvements)"
+
+  -- Verify `hillClimbTuning` deduplicates neighbor candidates (1 initial + 6 unique = 7 for #[(1,0),(1,0)]).
+  let dedupRes ← hillClimbTuning (fun θ => Gen.frequencyTuned θ 0 1 #[pure 0, pure 1])
+    { schedules := #[(1, 0), (1, 0)] } (fun _ => 1.0) (rounds := 1) (drawsPerEval := 5) settings
+  require (dedupRes.evaluations == 7)
+    s!"Expected 7 evaluations (no duplicate neighbors), got {dedupRes.evaluations}"
+
+  -- Verify `Choice.boundedFix` constructs deep multi-branch `Gen` without exponential blowup,
+  -- and `Tuning.Schema` + `hillClimbTuning` optimize a 2-site generator cleanly.
+  let (arithSchema, arithInit) := arithSchemaAndInit
+  require (arithSchema.totalEntries == 5 && (arithSchema.site? `binop).map (·.offset) == some 3)
+    s!"Unexpected arithSchema: {reprStr arithSchema}"
+  let deepGen : Gen ArithExpr := genArithExpr arithInit 22
+  require (deepGen.apLeaves == 1) "Deep boundedFix generator construction failed"
+  let arithScore (xs : Array ArithExpr) : Float :=
+    if xs.isEmpty then 0.0
+    else (xs.foldl (fun acc (e : ArithExpr) => acc + e.mulCount) 0).toFloat / xs.size.toFloat
+  let arithTuned ← hillClimbTuning (fun θ => genArithExpr θ 4) arithInit arithScore
+    (rounds := 3) (drawsPerEval := 50) settings
+  require (arithTuned.bestScore > arithTuned.initialScore && arithTuned.improvements > 0)
+    s!"Expected multi-site hillClimbTuning to increase mulCount: {reprStr arithTuned}"
+  let schemaRendered := arithSchema.render arithTuned.best
+  require (schemaRendered.contains "kind" && schemaRendered.contains "binop")
+    s!"Schema.render missing site names:\n{schemaRendered}"
+  let schemaJson ← IO.ofExcept (Lean.Json.parse (arithSchema.toJson arithTuned.best).compress)
+  require ((schemaJson.getObjValAs? (Array Lean.Json) "sites").toOption.map (·.size) == some 2)
+    "Schema.toJson site count mismatch"
+  IO.println s!"ok: model/Tuning Schema, boundedFix laziness, and multi-site hillClimbTuning ({arithTuned.initialScore} -> {arithTuned.bestScore})"
 
 end Tests.Model

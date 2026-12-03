@@ -71,13 +71,19 @@ private def candidateNeighbors (θ : Tuning) : Array Tuning := Id.run do
   let mut out : Array Tuning := #[]
   for i in [:θ.schedules.size] do
     let (base, slope) := θ.schedules[i]!
-    let bases := #[max 1 (base / 2), base + 1, base * 2 + 1]
-    for b in bases do
-      if b != base then
+    let mut seenBases : Array Nat := #[base]
+    for b in #[max 1 (base / 2), base + 1, base * 2 + 1] do
+      if !seenBases.contains b then
+        seenBases := seenBases.push b
         out := out.push { schedules := θ.schedules.set! i (b, slope) }
-    let slopes := #[if slope > 0 then slope - 1 else 1, slope + 1]
-    for s in slopes do
-      if s != slope then
+    let mut seenSlopes : Array Nat := #[slope]
+    let slopeSteps :=
+      if slope > 1 then #[slope / 2, slope - 1, slope + 1]
+      else if slope == 1 then #[0, 2]
+      else #[1]
+    for s in slopeSteps do
+      if !seenSlopes.contains s then
+        seenSlopes := seenSlopes.push s
         out := out.push { schedules := θ.schedules.set! i (base, s) }
   return out
 
@@ -88,6 +94,7 @@ strictly positive, every returned schedule preserves generator support when used
 def hillClimbTuning (gen : Tuning → Gen α) (initial : Tuning) (score : Array α → Float)
     (rounds : Nat := 4) (drawsPerEval : Nat := 80)
     (settings : Settings := { seed := some 42, database := none }) : IO TuningResult := do
+  IO.ofExcept (settings.validate.mapError toString)
   let evalScore (θ : Tuning) : IO Float := do
     let xs ← samples drawsPerEval (gen θ) settings
     let s := score xs

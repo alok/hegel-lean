@@ -30,7 +30,59 @@ structure Tuning.Site where
   holes : Array Nat := #[]
   deriving Repr, BEq, DecidableEq, Inhabited
 
+/-- Named collection of tunable branch sites for multi-site generators. -/
+structure Tuning.Schema where
+  sites : Array Tuning.Site := #[]
+  deriving Repr, BEq, DecidableEq, Inhabited
+
 namespace Tuning
+
+/-- Total number of flat schedule entries addressed by `schema`. -/
+def Schema.totalEntries (schema : Schema) : Nat :=
+  schema.sites.foldl (fun acc site => max acc (site.offset + site.arity)) 0
+
+/-- Build a contiguous `Schema` and matching initial `Tuning` from named per-site `(base, slope)`
+schedule arrays, eliminating manual offset arithmetic for multi-site generators. -/
+def Schema.ofSites (specs : Array (Lean.Name × Array (Nat × Nat))) : Schema × Tuning := Id.run do
+  let mut sites : Array Site := #[]
+  let mut schedules : Array (Nat × Nat) := #[]
+  for (name, entries) in specs do
+    let offset := schedules.size
+    let arity := entries.size
+    let holes := (Array.range arity).map (offset + ·)
+    sites := sites.push { name, offset, arity, holes }
+    schedules := schedules ++ entries
+  return ({ sites }, { schedules })
+
+/-- Look up a site by name. -/
+def Schema.site? (schema : Schema) (name : Lean.Name) : Option Site :=
+  schema.sites.find? (·.name == name)
+
+/-- Render a human-readable summary of a `Tuning` schedule against its named `Schema`. -/
+def Schema.render (schema : Schema) (θ : Tuning) : String := Id.run do
+  let mut lines : Array String := #[]
+  for site in schema.sites do
+    let mut parts : Array String := #[]
+    for i in [:site.arity] do
+      let (a, b) := θ.schedules.getD (site.offset + i) (1, 0)
+      parts := parts.push s!"({a}, {b})"
+    lines := lines.push s!"{site.name} [offset={site.offset}]: [{String.intercalate ", " parts.toList}]"
+  return String.intercalate "\n" lines.toList
+
+/-- Encode a `Tuning` schedule grouped by its named `Schema` sites for agentic tooling. -/
+def Schema.toJson (schema : Schema) (θ : Tuning) : Lean.Json :=
+  Lean.Json.mkObj [
+    ("sites", Lean.Json.arr (schema.sites.map fun site =>
+      let entries := (Array.range site.arity).map fun i =>
+        let (a, b) := θ.schedules.getD (site.offset + i) (1, 0)
+        Lean.Json.arr #[Lean.Json.num a, Lean.Json.num b]
+      Lean.Json.mkObj [
+        ("name", Lean.Json.str site.name.toString),
+        ("offset", Lean.Json.num site.offset),
+        ("arity", Lean.Json.num site.arity),
+        ("schedules", Lean.Json.arr entries)
+      ]))
+  ]
 
 /-- Weight of flat schedule index `index` at recursion depth `depth`. Always at least 1. -/
 def weight (θ : Tuning) (index depth : Nat) : Nat :=

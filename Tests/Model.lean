@@ -159,6 +159,77 @@ info: #genstats (genBST (Tuning.ofWeights #[1, 3]) 4 0 20) (40 draws)
 #guard_msgs in
 #genstats (draws := 40) (seed := 7) (genBST (Tuning.ofWeights #[1, 3]) 4 0 20)
 
+/-! Edge-case `#genstats` regression checks: indexed inductives (must not fail LCNF on `SizeOf`),
+huge `Nat` (O(1) size without Peano stack overflow), `Empty` (0 constructors), functions (no `Repr`),
+and duplicate macro expansion (no top-level env pollution). -/
+inductive IndexedFin : Nat → Type where
+  | z : IndexedFin 0
+  | s {n : Nat} : IndexedFin n → IndexedFin (n + 1)
+  deriving Repr
+
+/--
+info: #genstats (pure (.s .z) : StatGen (IndexedFin 1)) (5 draws)
+  outcomes: 5 ok (100.0%), 0 discarded, 0 out-of-fuel
+  diversity: 1 unique (20.0%)
+  choices:   min=0  p25=0  p50=0  p75=0  p90=0  max=0  mean=0.0
+  most common:
+    100.0% (5)  Tests.Model.IndexedFin.s (Tests.Model.IndexedFin.z)
+  samples:
+    Tests.Model.IndexedFin.s (Tests.Model.IndexedFin.z)
+    Tests.Model.IndexedFin.s (Tests.Model.IndexedFin.z)
+    Tests.Model.IndexedFin.s (Tests.Model.IndexedFin.z)
+-/
+#guard_msgs in
+#genstats (draws := 5) (seed := 0) (pure (.s .z) : StatGen (IndexedFin 1))
+
+private def genLargeNat [MonadChoice m] : m Nat := do
+  let x ← MonadChoice.chooseNat 5000000 5000001 (by omega)
+  return x.val
+
+/--
+info: #genstats genLargeNat (5 draws)
+  outcomes: 5 ok (100.0%), 0 discarded, 0 out-of-fuel
+  diversity: 2 unique (40.0%)
+  choices:   min=1  p25=1  p50=1  p75=1  p90=1  max=1  mean=1.0
+  size:      min=5000000  p25=5000000  p50=5000001  p75=5000001  p90=5000001  max=5000001  mean=5000000.6
+  most common:
+     60.0% (3)  5000001
+     40.0% (2)  5000000
+  samples:
+    5000001
+    5000000
+    5000000
+-/
+#guard_msgs in
+#genstats (draws := 5) (seed := 0) genLargeNat
+
+/--
+info: #genstats (MonadChoice.fail : StatGen Empty) (5 draws)
+  outcomes: 0 ok (0.0%), 5 discarded, 0 out-of-fuel
+  diversity: 0 unique (-)
+-/
+#guard_msgs in
+#genstats (draws := 5) (seed := 0) (MonadChoice.fail : StatGen Empty)
+
+private def genAdder [MonadChoice m] : m (Nat → Nat) := do
+  let k ← MonadChoice.chooseNat 0 3 (Nat.zero_le 3)
+  return (· + k.val)
+
+/--
+info: #genstats genAdder (5 draws)
+  outcomes: 5 ok (100.0%), 0 discarded, 0 out-of-fuel
+  choices:   min=1  p25=1  p50=1  p75=1  p90=1  max=1  mean=1.0
+-/
+#guard_msgs in
+#genstats (draws := 5) (seed := 0) genAdder
+
+local elab "twice_genstats_test" : command => do
+  Lean.Elab.Command.elabCommand (← `(#genstats (draws := 4) (seed := 0) chooseBool))
+  Lean.Elab.Command.elabCommand (← `(#genstats (draws := 4) (seed := 0) chooseBool))
+
+#guard_msgs (drop info) in
+twice_genstats_test
+
 /--
 info: 'Tests.Model.genBST_soundAndComplete' depends on axioms: [propext, Classical.choice, Quot.sound]
 -/

@@ -256,6 +256,7 @@ syntax (name := genStatsCmd) "#genstats " genStatsArg* term : command
 
 private structure Opts extends GenStats.Config where
   size? : Option Term := none
+  category? : Option Term := none
 
 private def asNatLit (v : Term) : CommandElabM Nat :=
   match v.raw.isNatLit? with
@@ -267,12 +268,13 @@ private def parseOpts (args : Array (TSyntax ``genStatsArg)) : CommandElabM Opts
   for arg in args do
     match arg with
     | `(genStatsArg| ($k:ident := $v:term)) =>
-      match k.getId with
+      match k.getId.eraseMacroScopes with
       | `draws => opts := { opts with draws := ← asNatLit v }
       | `fuel => opts := { opts with fuel := ← asNatLit v }
       | `seed => opts := { opts with seed := ← asNatLit v }
       | `size => opts := { opts with size? := some v }
-      | k => throwErrorAt arg "unknown #genstats option '{k}' (expected draws, fuel, seed, or size)"
+      | `category => opts := { opts with category? := some v }
+      | k => throwErrorAt arg "unknown #genstats option '{k}' (expected draws, fuel, seed, size, or category)"
     | _ => throwUnsupportedSyntax
   return opts
 
@@ -281,17 +283,21 @@ private structure CtorShape where
   numParams : Nat
   recFields : Array Bool
 
-private def getCtorShapes? (α : Expr) : MetaM (Option (Array CtorShape)) := do
+private def getCtorShapes? (α : Expr) : MetaM (Option (Name × Array CtorShape)) := do
   let αW ← whnfD α
   let fn := αW.getAppFn
   let .const indName lvls := fn | return none
-  let some (.inductInfo iv) := (← getEnv).find? indName | return none
+  let env ← getEnv
+  let some (.inductInfo iv) := env.find? indName | return none
   if iv.numIndices != 0 then return none
   let params := αW.getAppArgs
   if params.size != iv.numParams then return none
   let mut shapes := #[]
   for c in iv.ctors do
-    let some (.ctorInfo ci) := (← getEnv).find? c | return none
+    -- Skip types with private constructors from imported modules that cannot be pattern-matched.
+    if isPrivateName c && (env.getModuleIdxFor? c).isSome then
+      return none
+    let some (.ctorInfo ci) := env.find? c | return none
     let mut ty := ci.type.instantiateLevelParams ci.levelParams lvls
     for p in params do
       let .forallE _ _ body _ := ty | return none
@@ -299,11 +305,30 @@ private def getCtorShapes? (α : Expr) : MetaM (Option (Array CtorShape)) := do
     let recFields ← forallTelescope ty fun fields _ =>
       fields.mapM fun f => do isDefEq (← inferType f) αW
     shapes := shapes.push { ctor := c, numParams := iv.numParams, recFields }
-  return some shapes
+  return some (indName, shapes)
 
-private def mkHelperIdent (base : String) : CommandElabM Ident := do
-  let pos := ((← getRef).getPos?).getD 0
-  pure (mkIdent (Name.mkSimple s!"_{base}_{pos.byteIdx}"))
+private def builtinSizeTerm? (α : Expr) : MetaM (Option Term) := do
+  let αW ← whnfD α
+  let .const indName _ := αW.getAppFn | return none
+  let args := αW.getAppArgs
+  match indName with
+  | ``Nat => return some (← `(fun (n : Nat) => n))
+  | ``Int => return some (← `(fun (n : Int) => n.natAbs))
+  | ``String => return some (← `(fun (s : String) => s.length))
+  | ``ByteArray => return some (← `(fun (b : ByteArray) => b.size))
+  | ``Array => return some (← `(fun a => a.size))
+  | ``List => return some (← `(fun xs => xs.length))
+  | ``Fin => return some (← `(fun i => i.val))
+  | ``Vector => return some (← `(fun v => v.size))
+  | ``Subtype =>
+    if args.size >= 1 then
+      let inner ← whnfD args[0]!
+      if inner.isConstOf ``Nat then
+        return some (← `(fun x => x.val))
+      else if inner.isConstOf ``Int then
+        return some (← `(fun x => x.val.natAbs))
+    return none
+  | _ => return none
 
 private def rootIdent (n : Name) : Ident := mkIdent (`_root_ ++ n)
 
@@ -314,8 +339,8 @@ private def mkCtorPattern (shape : CtorShape) (fields : Array Term) : CommandEla
     args := args.push (← `(_))
   return ⟨Syntax.mkApp head (args ++ fields)⟩
 
-private def emitSizeDef (fnId : Ident) (αStx : Term) (shapes : Array CtorShape) :
-    CommandElabM Unit := do
+private def mkSizeTerm (αStx : Term) (shapes : Array CtorShape) : CommandElabM Term := do
+  let fnId := mkIdent `_genStatsSize
   let mut alts : Array (TSyntax ``Lean.Parser.Term.matchAlt) := #[]
   for shape in shapes do
     let mut fields : Array Term := #[]
@@ -329,18 +354,15 @@ private def emitSizeDef (fnId : Ident) (αStx : Term) (shapes : Array CtorShape)
         fields := fields.push (← `(_))
     let pat ← mkCtorPattern shape fields
     alts := alts.push (← `(Lean.Parser.Term.matchAltExpr| | $pat => $body))
-  elabCommand (← `(private partial def $fnId : $αStx → Nat :=
-    fun x => match x with $alts:matchAlt*))
+  `(let rec $fnId:ident (x : $αStx) : Nat := (match x with $alts:matchAlt*); $fnId)
 
-private def emitCtorDef (fnId : Ident) (αStx : Term) (shapes : Array CtorShape) :
-    CommandElabM Unit := do
+private def mkCtorTerm (αStx : Term) (shapes : Array CtorShape) : CommandElabM Term := do
   let mut alts : Array (TSyntax ``Lean.Parser.Term.matchAlt) := #[]
   for shape in shapes do
     let pat ← mkCtorPattern shape (← shape.recFields.mapM fun _ => `(_))
     let shortName := Syntax.mkStrLit (shape.ctor.componentsRev.headD shape.ctor).toString
     alts := alts.push (← `(Lean.Parser.Term.matchAltExpr| | $pat => $shortName))
-  elabCommand (← `(private def $fnId : $αStx → String :=
-    fun x => match x with $alts:matchAlt*))
+  `(fun (x : $αStx) => match x with $alts:matchAlt*)
 
 private def mkOptArg : Option Term → CommandElabM Term
   | some f => `(some ($f))
@@ -349,7 +371,7 @@ private def mkOptArg : Option Term → CommandElabM Term
 elab_rules : command
   | `(#genstats $args:genStatsArg* $g:term) => do
     let opts ← parseOpts args
-    let (αStx, hasRepr, hasSizeOf, shapes?) ← liftTermElabM do
+    let (αStx, hasRepr, builtinSize?, shapes?) ← liftTermElabM do
       let α ← mkFreshExprMVar (some (mkSort Level.one))
       discard <| Term.elabTermEnsuringType g (mkApp (mkConst ``Hegel.Model.StatGen) α)
       Term.synthesizeSyntheticMVarsNoPostponing
@@ -358,22 +380,16 @@ elab_rules : command
         throwErrorAt g "#genstats: could not infer the generator's output type"
       let αStx ← PrettyPrinter.delab α
       let hasRepr := (← synthInstance? (← mkAppM ``Repr #[α])).isSome
-      let hasSizeOf := (← synthInstance? (← mkAppM ``SizeOf #[α])).isSome
+      let builtinSize? ← builtinSizeTerm? α
       let shapes? ← getCtorShapes? α
-      pure (αStx, hasRepr, hasSizeOf, shapes?)
-    let mut sizeArg? : Option Term := opts.size?
-    let mut ctorArg? : Option Term := none
-    if let some shapes := shapes? then
-      if !shapes.isEmpty then
-        if sizeArg?.isNone then
-          let fnId ← mkHelperIdent "genStatsSize"
-          emitSizeDef fnId αStx shapes
-          sizeArg? := some fnId
-        let fnId ← mkHelperIdent "genStatsCtor"
-        emitCtorDef fnId αStx shapes
-        ctorArg? := some fnId
-    if sizeArg?.isNone && hasSizeOf then
-      sizeArg? := some (← `(fun a => sizeOf a))
+      pure (αStx, hasRepr, builtinSize?, shapes?)
+    let mut sizeArg? : Option Term := opts.size?.orElse fun _ => builtinSize?
+    let mut ctorArg? : Option Term := opts.category?
+    if let some (indName, shapes) := shapes? then
+      if sizeArg?.isNone && shapes.any (·.recFields.any id) then
+        sizeArg? := some (← mkSizeTerm αStx shapes)
+      if ctorArg?.isNone && shapes.size > 1 && indName != ``Nat then
+        ctorArg? := some (← mkCtorTerm αStx shapes)
     let reprArg? : Option Term ← if hasRepr then pure (some (← `(Hegel.GenStats.reprLine))) else pure none
     let label :=
       let raw := match g.raw.getSubstring? (withLeading := false) (withTrailing := false) with

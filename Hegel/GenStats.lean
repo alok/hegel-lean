@@ -222,14 +222,16 @@ end Hegel.GenStats
 
 namespace Hegel
 
-/-- Measure distribution statistics of any native `Hegel.Gen α` using `Hegel.samples`. -/
+/-- Measure distribution statistics of any native `Hegel.Gen α` using `Hegel.samplesWithStats`,
+reporting accurate discard and overrun counts alongside value summaries. -/
 def genStats [Repr α] (label : String) (gen : Gen α) (draws : Nat := 200)
     (size? : Option (α → Nat) := none)
     (category? : Option (α → String) := none)
     (settings : Settings := {}) : IO GenStats.Report := do
-  let values ← samples draws gen settings
-  let discarded := draws - values.size
-  return GenStats.summarize label draws values discarded 0 none size? (some GenStats.reprLine) category?
+  let res ← samplesWithStats draws gen settings
+  let attempts := res.values.size + res.discarded + res.overruns
+  return GenStats.summarize label attempts res.values res.discarded res.overruns none
+    size? (some GenStats.reprLine) category?
 
 end Hegel
 

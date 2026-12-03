@@ -2,6 +2,7 @@ import Hegel.Property
 import Hegel.Report.Style
 import Hegel.Telemetry
 import Std.Data.HashMap
+import Std.Time.DateTime.Timestamp
 
 namespace Hegel
 
@@ -29,8 +30,10 @@ structure CaseResult where
   deriving Repr, Inhabited
 
 def CaseResult.toEvidence (result : CaseResult) : FailureEvidence :=
-  let note := result.notes.find? fun note =>
+  let matched := result.notes.find? fun note =>
     note.isFailure && (note.source.map (·.origin == result.origin) |>.getD true)
+  -- Fall back to the terminal failure note when `Property.signature` overrode `result.origin`.
+  let note := matched.orElse fun _ => result.notes.reverse.find? (·.isFailure)
   let diff := note.bind fun note => match note.kind with
     | .failure diff | .branchFailure diff => diff
     | _ => none
@@ -298,27 +301,72 @@ private def caseStatusOpenPBTStats : CaseStatus → String
   | .failed => "failed"
   | .discarded | .overrun | .error => "gave_up"
 
+private def currentUnixSecs : IO Float := do
+  let ts ← Std.Time.Timestamp.now
+  return Float.ofInt ts.toNanosecondsSinceUnixEpoch.toInt / 1000000000.0
+
+private def buildObservabilityStats (valid : Nat)
+    (labelCounts : Std.HashMap String Nat)
+    (coverAccum : Std.HashMap String (Nat × Float × Bool))
+    (featureAccum : Std.HashMap String (Array Float)) :
+    Array LabelStat × Array CoverStat × Array FeatureSummary :=
+  let labelStats := (labelCounts.toArray.map fun (k, c) =>
+    ({ name := k, count := c, total := valid } : LabelStat)).qsort (·.name < ·.name)
+  let coverStats := (coverAccum.toArray.map fun (k, (hits, minPct, req)) =>
+    let pct := if valid == 0 then 0.0 else (hits.toFloat * 100.0) / valid.toFloat
+    ({ name := k, hits, total := valid, minPercent := minPct, required := req,
+       satisfied := valid > 0 && pct >= minPct } : CoverStat)).qsort (·.name < ·.name)
+  let featureSummaries := (featureAccum.toArray.map fun (k, vals) =>
+    Telemetry.summarizeFeature k vals).qsort (·.name < ·.name)
+  (labelStats, coverStats, featureSummaries)
+
+private def finalizeReport (settings : Settings) (sink? : Option ObservationSink)
+    (runStartSecs : Float) (obsLines : Array String) (report : Report) : IO Report := do
+  let mut report := report
+  let pathsValid := settings.validate.isOk
+  if pathsValid then
+    if let some dir := settings.observationsDir then
+      let infoLine := (Telemetry.reportInfoToOpenPBTStatsJson runStartSecs report.name report.render).compress
+      let path := dir / Telemetry.safeFileName report.name
+      if let .error err ← (Telemetry.appendJsonLines path (obsLines.push infoLine)).toBaseIO then
+        report := { report with
+          healthWarnings := report.healthWarnings.push { kind := .sinkError, message := toString err } }
+    if let some jsonPath := settings.reportJsonPath then
+      if let .error err ← (Telemetry.appendJsonLines jsonPath #[report.toJson.compress]).toBaseIO then
+        report := { report with
+          healthWarnings := report.healthWarnings.push { kind := .sinkError, message := toString err } }
+  if let some sink := sink? then
+    if let .error err ← (sink.onFinish report).toBaseIO then
+      report := { report with
+        healthWarnings := report.healthWarnings.push { kind := .sinkError, message := toString err } }
+  return report
+
 /-- Run and shrink a property, optionally streaming per-case observations to a sink.
 Engine errors, unmet required coverage, and failed health checks never count as passes. -/
 def checkWithSink (name : String) (property : Property Unit)
     (sink? : Option ObservationSink := none) (settings : Settings := {}) : IO Report := do
+  let traceObservations := settings.observationsDir.isSome || sink?.isSome
+  let runStartSecs ← if traceObservations then currentUnixSecs else pure 0.0
   try
-    let traceObservations := settings.observationsDir.isSome || sink?.isSome
-    let runStartSecs ← if traceObservations then
-      pure ((← IO.monoNanosNow).toFloat / 1000000000.0)
-    else pure 0.0
     let session ← newSession name settings
     try
+      let baseHowGenerated :=
+        if settings.phases == #[.reuse] then "reuse"
+        else if settings.phases == #[.explicit] then "explicit"
+        else "generate"
+      let hasShrink := settings.phases.contains .shrink
       let mut evaluations := 0
       let mut stats : Stats := {}
       let mut observations : Array CaseResult := #[]
       let mut sawFailure := false
+      let mut inShrink := false
       let mut labelCounts : Std.HashMap String Nat := {}
       let mut coverAccum : Std.HashMap String (Nat × Float × Bool) := {}
       let mut featureAccum : Std.HashMap String (Array Float) := {}
       let mut obsLines : Array String := #[]
       let mut sinkWarnings : Array HealthWarning := #[]
       while ← engineIO (Internal.next session) do
+        let caseHowGenerated := if inShrink then "shrink" else baseHowGenerated
         let startedNanos ← if traceObservations then IO.monoNanosNow else pure 0
         let result ← execute session property settings traceObservations
         let elapsedNanos ← if traceObservations then pure ((← IO.monoNanosNow) - startedNanos) else pure 0
@@ -363,13 +411,16 @@ def checkWithSink (name : String) (property : Property Unit)
           sawFailure := true
           observations := observations.filter (·.origin != result.origin) |>.push result
         | .error => pure ()
+        if hasShrink && sawFailure &&
+            (!settings.reportMultipleFailures || stats.valid >= settings.maxExamples.toNat) then
+          inShrink := true
         if traceObservations then
           let obsCase : ObservationCase := {
             property := name
             status := caseStatusOpenPBTStats result.status
             statusReason := if result.status == .failed || result.status == .error then result.message else ""
             representation := String.intercalate ", " result.annotations.toList
-            howGenerated := if sawFailure then "shrink" else "generate"
+            howGenerated := caseHowGenerated
             labels := result.labels
             covers := result.covers
             features := result.features
@@ -390,13 +441,21 @@ def checkWithSink (name : String) (property : Property Unit)
             trace := Trace.build result.notes result.events
             cleanupDiagnostics := result.cleanupDiagnostics
             evidence := .skipped .afterCleanupFailure : Failure }] else #[]
-          return {
+          let (labelStats, coverStats, featureSummaries) :=
+            buildObservabilityStats stats.valid labelCounts coverAccum featureAccum
+          return ← finalizeReport settings sink? runStartSecs obsLines {
             name, outcome := .error, evaluations, stats, failures
             cleanupDiagnostics := result.cleanupDiagnostics
+            labels := labelStats, covers := coverStats, features := featureSummaries
             healthWarnings := sinkWarnings
             message := "Resource cleanup failed; campaign stopped before further execution" }
         if result.status == .error then
-          return { name, outcome := .error, evaluations, stats, healthWarnings := sinkWarnings, message := result.message }
+          let (labelStats, coverStats, featureSummaries) :=
+            buildObservabilityStats stats.valid labelCounts coverAccum featureAccum
+          return ← finalizeReport settings sink? runStartSecs obsLines {
+            name, outcome := .error, evaluations, stats
+            labels := labelStats, covers := coverStats, features := featureSummaries
+            healthWarnings := sinkWarnings, message := result.message }
       let result ← engineIO (Internal.result session)
       let mut outcome := match result.status with
         | 0 => Outcome.passed
@@ -471,22 +530,17 @@ def checkWithSink (name : String) (property : Property Unit)
         else if result.status == 1 &&
             !(settings.database.map toString |>.getD "").isEmpty then
           .stored (settings.databaseKey.getD name) else .unstored
-      let labelStats := (labelCounts.toArray.map fun (k, c) =>
-        ({ name := k, count := c, total := stats.valid } : LabelStat)).qsort (·.name < ·.name)
-      let coverStats := (coverAccum.toArray.map fun (k, (hits, minPct, req)) =>
-        let pct := if stats.valid == 0 then 0.0 else (hits.toFloat * 100.0) / stats.valid.toFloat
-        ({ name := k, hits, total := stats.valid, minPercent := minPct, required := req,
-           satisfied := stats.valid > 0 && pct >= minPct } : CoverStat)).qsort (·.name < ·.name)
-      let featureSummaries := (featureAccum.toArray.map fun (k, vals) =>
-        Telemetry.summarizeFeature k vals).qsort (·.name < ·.name)
+      let (labelStats, coverStats, featureSummaries) :=
+        buildObservabilityStats stats.valid labelCounts coverAccum featureAccum
       let mut healthWarnings := sinkWarnings
       let mut unmetRequired : Array String := #[]
-      for cov in coverStats do
-        if !cov.satisfied then
-          let msg := s!"cover {cov.name.quote} met {Telemetry.formatPercent cov.hits cov.total} ({cov.hits}/{cov.total}), below required {Telemetry.formatFloat1 cov.minPercent}%"
-          healthWarnings := healthWarnings.push { kind := .uncovered, message := msg }
-          if cov.required || settings.failOnUncovered then
-            unmetRequired := unmetRequired.push msg
+      if outcome == .passed then
+        for cov in coverStats do
+          if !cov.satisfied then
+            let msg := s!"cover {cov.name.quote} met {Telemetry.formatPercent cov.hits cov.total} ({cov.hits}/{cov.total}), below required {Telemetry.formatFloat1 cov.minPercent}%"
+            healthWarnings := healthWarnings.push { kind := .uncovered, message := msg }
+            if cov.required || settings.failOnUncovered then
+              unmetRequired := unmetRequired.push msg
       if outcome == .passed && !unmetRequired.isEmpty then
         outcome := .error
         message := "Coverage requirement not met: " ++ String.intercalate "; " unmetRequired.toList
@@ -494,28 +548,15 @@ def checkWithSink (name : String) (property : Property Unit)
         healthWarnings := healthWarnings.push {
           kind := .highDiscardRate
           message := s!"{stats.invalid} discarded vs {stats.valid} valid cases; consider constructing valid inputs directly" }
-      let mut report : Report := {
+      let report : Report := {
         name, outcome, evaluations, failures, message, stats, engineOutput
         cleanupDiagnostics, reproduction
         labels := labelStats, covers := coverStats, features := featureSummaries
         healthWarnings }
-      if let some dir := settings.observationsDir then
-        let infoLine := (Telemetry.reportInfoToOpenPBTStatsJson runStartSecs name report.render).compress
-        let path := dir / Telemetry.safeFileName name
-        if let .error err ← (Telemetry.appendJsonLines path (obsLines.push infoLine)).toBaseIO then
-          report := { report with
-            healthWarnings := report.healthWarnings.push { kind := .sinkError, message := toString err } }
-      if let some jsonPath := settings.reportJsonPath then
-        if let .error err ← (Telemetry.appendJsonLines jsonPath #[report.toJson.compress]).toBaseIO then
-          report := { report with
-            healthWarnings := report.healthWarnings.push { kind := .sinkError, message := toString err } }
-      if let some sink := sink? then
-        if let .error err ← (sink.onFinish report).toBaseIO then
-          report := { report with
-            healthWarnings := report.healthWarnings.push { kind := .sinkError, message := toString err } }
-      return report
+      return ← finalizeReport settings sink? runStartSecs obsLines report
     finally engineIO (Internal.close session)
-  catch e => return { name, outcome := .error, message := toString e }
+  catch e =>
+    finalizeReport settings sink? runStartSecs #[] { name, outcome := .error, message := toString e }
 
 /-- Run and shrink a property. Engine errors and failed health checks never count as passes. -/
 def check (name : String) (property : Property Unit) (settings : Settings := {}) : IO Report :=
@@ -551,17 +592,27 @@ def runTestsWithEnv (tests : Array Test) : IO UInt32 := do
     passed := passed && report.isSuccess
   return if passed then 0 else 1
 
-/-- Draw from one generation-only campaign. Exhausted finite spaces can yield fewer values. -/
-def samples (count : Nat) (gen : Gen α) (settings : Settings := {}) : IO (Array α) := do
+/-- Collected samples along with exact discard and overrun counts from a generation campaign. -/
+structure SampleResult (α : Type) where
+  values : Array α := #[]
+  discarded : Nat := 0
+  overruns : Nat := 0
+  deriving Repr, Inhabited
+
+/-- Draw from one generation-only campaign, retaining exact discard and overrun counts. -/
+def samplesWithStats (count : Nat) (gen : Gen α) (settings : Settings := {}) :
+    IO (SampleResult α) := do
   IO.ofExcept (settings.validate.mapError toString)
   if count >= 2 ^ 64 then throw (IO.userError "Sample count exceeds UInt64")
-  if count == 0 then return #[]
+  if count == 0 then return {}
   let config := { settings with
     maxExamples := count.toUInt64, database := none, databaseKey := none
     phases := #[.generate] }
   let session ← newSession "samples" config
   try
     let mut values := #[]
+    let mut discarded := 0
+    let mut overruns := 0
     while ← engineIO (Internal.next session) do
       let observed ← IO.mkRef (none : Option α)
       let result ← execute session (do observed.set (some (← Property.draw gen))) config
@@ -569,12 +620,17 @@ def samples (count : Nat) (gen : Gen α) (settings : Settings := {}) : IO (Array
       | .passed =>
         let some value ← observed.get | throw (IO.userError "Sampling produced no value")
         values := values.push value
-      | .discarded | .overrun => pure ()
+      | .discarded => discarded := discarded + 1
+      | .overrun => overruns := overruns + 1
       | .failed | .error => throw (IO.userError result.message)
     let result ← engineIO (Internal.result session)
     if result.status != 0 then throw (IO.userError result.message)
-    return values
+    return { values, discarded, overruns }
   finally engineIO (Internal.close session)
+
+/-- Draw from one generation-only campaign. Exhausted finite spaces can yield fewer values. -/
+def samples (count : Nat) (gen : Gen α) (settings : Settings := {}) : IO (Array α) :=
+  (·.values) <$> samplesWithStats count gen settings
 
 /-- Draw exactly one case. A discard or exhausted choice budget raises an IO error. -/
 def sample (gen : Gen α) (settings : Settings := {}) : IO α := do

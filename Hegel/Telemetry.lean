@@ -115,15 +115,15 @@ def healthWarningToJson (w : HealthWarning) : Json :=
 
 /-- Render one evaluated case in the OpenPBTStats JSONL format (compatible with Tyche). -/
 def observationCaseToOpenPBTStatsJson (runStartSecs : Float) (c : ObservationCase) : Json := Id.run do
-  let mut featureFields : List (String × Json) := []
+  let mut featureFields : Array (String × Json) := #[]
   for lbl in c.labels do
-    featureFields := featureFields ++ [(lbl, Json.str "")]
+    featureFields := featureFields.push (lbl, Json.str "")
   for (name, val) in c.features do
-    featureFields := featureFields ++ [(name, featureValueToJson val)]
+    featureFields := featureFields.push (name, featureValueToJson val)
   for cov in c.covers do
-    featureFields := featureFields ++ [(s!"cover:{cov.name}", Json.str (toString cov.met))]
+    featureFields := featureFields.push (s!"cover:{cov.name}", Json.bool cov.met)
   if let some score := c.score then
-    featureFields := featureFields ++ [("target", floatToJson score)]
+    featureFields := featureFields.push ("target", floatToJson score)
   let obsFields := c.observations.toList.map fun (name, val) => (name, featureValueToJson val)
   let seedJson := match c.seed with
     | some s => Json.num s.toNat
@@ -136,7 +136,7 @@ def observationCaseToOpenPBTStatsJson (runStartSecs : Float) (c : ObservationCas
     ("status_reason", Json.str c.statusReason),
     ("representation", Json.str c.representation),
     ("how_generated", Json.str c.howGenerated),
-    ("features", Json.mkObj featureFields),
+    ("features", Json.mkObj featureFields.toList),
     ("observations", Json.mkObj obsFields),
     ("timing", Json.mkObj [("execute:test", floatToJson (c.elapsedNanos.toFloat / 1000000000.0))]),
     ("metadata", Json.mkObj [

@@ -81,18 +81,19 @@ def observeText (name : String) (value : Unit → String) : Property Unit :=
   observe name (fun _ => .text (value ()))
 
 /-- Run `action`, recording its elapsed duration in microseconds (`name (µs)`) when an
-observation sink is active. Zero timing overhead when observation tracing is off. -/
-def measure (name : String) (action : Property α) : Property α := do
-  let context ← getContext
+observation sink is active, even if `action` aborts. Zero timing overhead when tracing is off. -/
+def measure (name : String) (action : Property α) : Property α := fun context => do
   if !context.traceObservations then
-    return ← action
+    return ← action context
   let started ← IO.monoNanosNow
-  let result ← action
+  let result ← (action context).toBaseIO
   let elapsed := (← IO.monoNanosNow) - started
   let micros := elapsed.toFloat / 1000.0
   if !micros.isNaN && !micros.isInf then
     context.observations.modify (·.push (s!"{name} (µs)", .number micros))
-  return result
+  match result with
+  | .ok value => return value
+  | .error e => throw e
 
 /-- Override the failure origin for subsequent assertions in this test case.
 Distinct signatures allow `reportMultipleFailures` to separate, shrink, and replay

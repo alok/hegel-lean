@@ -191,6 +191,14 @@ def run : IO Unit := do
     s!"First OpenPBTStats record type mismatch: {firstJson.compress}"
   require ((firstJson.getObjValAs? String "property").toOption == some "obs/test:case")
     "OpenPBTStats property name mismatch"
+  let some runStart := (firstJson.getObjValAs? Float "run_start").toOption
+    | throw (IO.userError s!"Missing numeric run_start in {firstJson.compress}")
+  require (runStart > 1700000000.0)
+    s!"OpenPBTStats run_start must be Unix epoch seconds, got {runStart}"
+  let some firstFeatures := (firstJson.getObjVal? "features").toOption
+    | throw (IO.userError "Missing features object in OpenPBTStats test_case")
+  require ((firstFeatures.getObjValAs? Bool "cover:high").toOption.isSome)
+    s!"Expected boolean cover:high feature in OpenPBTStats, got {firstFeatures.compress}"
   let lastJson ← IO.ofExcept (Lean.Json.parse obsLines.getLast!)
   require ((lastJson.getObjValAs? String "type").toOption == some "info")
     "Trailing OpenPBTStats record must have type=info"
@@ -202,6 +210,115 @@ def run : IO Unit := do
     "Report JSON outcome mismatch"
   require ((parsedReport.getObjValAs? String "name").toOption == some "obs/test:case")
     "Report JSON name mismatch"
+
+  -- 6. Regression checks for how_generated, measure on abort, signature diff/source,
+  -- early-exit sink flushing, sink errors, failing-campaign warnings, and native genStats discards.
+  let noShrinkCases ← IO.mkRef (#[] : Array ObservationCase)
+  let noShrinkRep ← checkWithSink "no-shrink-how-generated" (do
+    let n ← forAll! (Gen.nat 0 100)
+    assertProp! (n < 50)
+  ) (some { onCase := fun c => noShrinkCases.modify (·.push c) })
+    { settings with maxExamples := 50, phases := #[.generate], reportMultipleFailures := true }
+  require (noShrinkRep.outcome == .failed) noShrinkRep.render
+  require ((← noShrinkCases.get).all (·.howGenerated == "generate"))
+    s!"Expected all cases labeled 'generate' with shrinking disabled, got {reprStr ((← noShrinkCases.get).map (·.howGenerated))}"
+
+  let singleFailCases ← IO.mkRef (#[] : Array ObservationCase)
+  let singleFailRep ← checkWithSink "single-fail-shrink-transition" (do
+    let n ← forAll! (Gen.nat 0 100)
+    assertProp! (n < 50)
+  ) (some { onCase := fun c => singleFailCases.modify (·.push c) })
+    { settings with maxExamples := 50, reportMultipleFailures := false }
+  require (singleFailRep.outcome == .failed) singleFailRep.render
+  let sfCases ← singleFailCases.get
+  let some firstFailIdx := sfCases.findIdx? (·.status == "failed")
+    | throw (IO.userError "Missing failing case in single-fail trace")
+  require (sfCases[firstFailIdx]!.howGenerated == "generate")
+    s!"Discovering failure must be labeled 'generate', got {sfCases[firstFailIdx]!.howGenerated}"
+  require (sfCases.size > firstFailIdx + 1 && sfCases[firstFailIdx + 1]!.howGenerated == "shrink")
+    "Post-failure probes with reportMultipleFailures=false should be labeled 'shrink'"
+
+  -- `measure` must record duration even when its action aborts with a failure.
+  let measCases ← IO.mkRef (#[] : Array ObservationCase)
+  let _ ← checkWithSink "measure-on-fail" (do
+    let _ ← measure "failing-op" (assert! false because "boom")
+    pure ()
+  ) (some { onCase := fun c => measCases.modify (·.push c) })
+    { settings with maxExamples := 5, phases := #[.generate] }
+  require ((← measCases.get).any fun c => c.observations.any (·.1 == "failing-op (µs)"))
+    "Property.measure dropped timing observation when inner action aborted"
+
+  -- `withSignature` + `assertEq!` must preserve `FailureEvidence.source` and `FailureEvidence.diff`.
+  let sigDiffRep ← check "signature-preserves-diff" (do
+    let n ← forAll! (Gen.nat 0 10)
+    withSignature "custom/eq-bug" do
+      assertEq! n (n + 1)
+  ) settings
+  require (sigDiffRep.outcome == .failed && !sigDiffRep.failures.isEmpty) sigDiffRep.render
+  match sigDiffRep.failures[0]!.evidence with
+  | .reconstructed ev =>
+    require (ev.source.isSome && ev.diff.isSome)
+      s!"withSignature dropped source or diff from FailureEvidence: {reprStr ev}"
+  | other => throw (IO.userError s!"Expected reconstructed evidence, got {reprStr other}")
+
+  -- Failing campaigns must not emit spurious `uncovered` health warnings.
+  let failCovRep ← check "fail-no-spurious-uncovered" (do
+    let n ← forAll! (Gen.nat 0 100)
+    cover (n == 99) "rare" 50.0
+    assertProp! (n < 10)
+  ) settings
+  require (failCovRep.outcome == .failed) failCovRep.render
+  require (!failCovRep.healthWarnings.any (·.kind == .uncovered))
+    s!"Failing campaign emitted spurious uncovered warning: {reprStr failCovRep.healthWarnings}"
+
+  -- Early exits (property error and cleanup failure) must still flush observations, reportJson, and sink.onFinish.
+  let errFinish ← IO.mkRef false
+  let errObsDir := tmpDir / "err-obs"
+  let errJsonPath := tmpDir / "err-reports.jsonl"
+  let errRep ← checkWithSink "early-error-flushes" (do
+    let n ← forAll! (Gen.nat 0 10)
+    label "seen-before-error"
+    if n > 0 then throw (.error "synthetic error")
+  ) (some { onCase := fun _ => pure (), onFinish := fun _ => errFinish.set true })
+    { settings with observationsDir := some errObsDir, reportJsonPath := some errJsonPath }
+  require (errRep.outcome == .error && (← errFinish.get)) "Early error did not invoke sink.onFinish"
+  require (← (errObsDir / Telemetry.safeFileName "early-error-flushes").pathExists)
+    "Early error did not flush OpenPBTStats file"
+  require (← errJsonPath.pathExists) "Early error did not append reportJsonPath"
+
+  let cleanFinish ← IO.mkRef false
+  let cleanObsDir := tmpDir / "clean-obs"
+  let cleanJsonPath := tmpDir / "clean-reports.jsonl"
+  let cleanRep ← checkWithSink "cleanup-error-flushes" (do
+    let _ ← forAll! (Gen.nat 0 10)
+    registerFinalizer (throw (IO.userError "cleanup fail"))
+  ) (some { onCase := fun _ => pure (), onFinish := fun _ => cleanFinish.set true })
+    { settings with observationsDir := some cleanObsDir, reportJsonPath := some cleanJsonPath }
+  require (cleanRep.outcome == .error && (← cleanFinish.get)) "Cleanup error did not invoke sink.onFinish"
+  require (← (cleanObsDir / Telemetry.safeFileName "cleanup-error-flushes").pathExists)
+    "Cleanup error did not flush OpenPBTStats file"
+  require (← cleanJsonPath.pathExists) "Cleanup error did not append reportJsonPath"
+
+  -- Failing ObservationSink callbacks record `.sinkError` health warnings without aborting the campaign.
+  let badSinkRep ← checkWithSink "failing-sink-warns" (do
+    let _ ← forAll! (Gen.nat 0 5)
+    pure ()
+  ) (some {
+      onCase := fun _ => throw (IO.userError "onCase boom")
+      onFinish := fun _ => throw (IO.userError "onFinish boom") })
+    { settings with maxExamples := 5 }
+  require (badSinkRep.isSuccess && badSinkRep.healthWarnings.any (·.kind == .sinkError))
+    s!"Expected passing report with sinkError warnings, got {badSinkRep.render}"
+
+  -- Native `Hegel.genStats` must report true discard counts rather than `draws - succeeded`.
+  let discardingGen : Gen Nat := do
+    let n ← Gen.nat 0 100
+    Gen.assume (n % 2 == 0)
+    return n
+  let gsDisc ← genStats "even-discarding" discardingGen 40 (settings := settings)
+  require (gsDisc.succeeded == 40 && gsDisc.discarded > 0 && gsDisc.draws == gsDisc.succeeded + gsDisc.discarded + gsDisc.outOfFuel)
+    s!"Native genStats misreported discards: {reprStr gsDisc}"
+
   -- Verify worker-branch observations fold back into the root campaign report.
   let branchObs ← check "concurrent branch labels" (do
     let _ ← Property.Branch.concurrently (label "left-branch") (label "right-branch")
@@ -215,6 +332,6 @@ def run : IO Unit := do
   require (!({ reportJsonPath := some "a\x00b" } : Settings).validate.isOk) "NUL reportJsonPath"
   -- Clean up temporary files.
   IO.FS.removeDirAll tmpDir
-  IO.println "ok: observability/OpenPBTStats JSONL, Report.toJson, sinks, and concurrent fold"
+  IO.println "ok: observability/OpenPBTStats JSONL, Report.toJson, sinks, early-exit flush, and concurrent fold"
 
 end Tests.Observability

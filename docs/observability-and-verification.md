@@ -39,10 +39,11 @@ def checkHead : Property Unit := spec_check% (size := 12) headSpec   -- dependen
 - **Dependent `Prop` hypotheses** (used in later types or terms, such as `(⟨0, h⟩ : Fin n)` or
   `xs.head h`) elaborate through `dite`, supplying a genuine kernel proof `h : P` on the accepted
   branch and `Property.discard` otherwise.
-- `let` bindings in the telescope are preserved.
+- `let` bindings in the telescope are preserved without zeta-duplicating their right-hand sides.
 - Polymorphic or universe-polymorphic statements must be instantiated explicitly, e.g.
-  `spec_check% (@List.reverse_reverse Nat)`. Undecidable hypotheses or conclusions are compile-time
-  errors.
+  `spec_check% (List.reverse_append (α := Nat))` or `spec_check% (@List.reverse_reverse Nat)`;
+  remaining implicit value/proof binders are automatically abstracted into generated parameters or
+  preconditions. Undecidable hypotheses or conclusions are compile-time errors.
 
 ## Observability, coverage, signatures, and OpenPBTStats
 
@@ -67,13 +68,17 @@ let _ ← Property.measure "work" (pure ())                 -- timed in µs only
   (ignoring `NaN`/`±Inf`), and `featureText` also records `"name=value"` labels.
 - `Property.observe*` and `Property.measure` are strictly lazy: their closures and timers run only
   when `Settings.observationsDir` is set or `checkWithSink` attaches an `ObservationSink`.
+  `Property.measure` still records elapsed time when its inner action aborts.
 - `Property.signature` and `Property.withSignature` override the failure origin for assertions
-  inside a case, letting `reportMultipleFailures := true` discover, separate, shrink, and replay
-  distinct bug classes raised from a single assertion (including origins containing embedded NULs).
+  inside a case while preserving assertion `SourceLocation` and structural `Diff` evidence,
+  letting `reportMultipleFailures := true` discover, separate, shrink, and replay distinct bug
+  classes raised from a single assertion (including origins containing embedded NULs).
 - `Report.toJson` encodes the full report (outcome, stats, failures, labels, covers, features,
   health warnings). Setting `Settings.reportJsonPath` appends one JSON line per run; setting
-  `Settings.observationsDir` writes OpenPBTStats JSONL traces compatible with
-  [Tyche](https://github.com/tyche-pbt/tyche-extension).
+  `Settings.observationsDir` writes OpenPBTStats JSONL traces (with Unix epoch `run_start`
+  timestamps and boolean cover features) compatible with
+  [Tyche](https://github.com/tyche-pbt/tyche-extension). Sinks and trace files are flushed on
+  normal completion as well as on early property or cleanup errors.
 - `Settings.applyEnv` and `runTestsWithEnv` apply `HEGEL_SEED`, `HEGEL_EXAMPLES`, `HEGEL_DATABASE`,
   `HEGEL_VERBOSITY`, `HEGEL_SHOW_STATISTICS`, `HEGEL_FAIL_ON_UNCOVERED`, `HEGEL_OBSERVATIONS`, and
   `HEGEL_REPORT_JSON` without recompiling, rejecting malformed values explicitly.
@@ -104,26 +109,36 @@ The same definition has four interpretations:
 | --- | --- | --- |
 | `Hegel.Gen` | `Hegel.Model` | Native `libhegel` execution with shrinking, targeting, and replay |
 | `Model.Support` | `Hegel.Model` | Kernel-checked `IsSoundFor`, `IsCompleteFor`, `IsSoundAndComplete` (0 Mathlib) |
-| `Model.Dist`, `Model.CostDist` | `Hegel.Model` | Exact rational sub-probability mass functions (`Rat`), expectations, choice cost |
+| `Model.Dist`, `Model.CostDist` | `Hegel.Model` | Exact rational sub-probability mass functions (`Rat`), `Dist.compress`, sub-probability & choice-cost linearity laws |
 | `Model.StatGen` | `Hegel.Model`, `Hegel.GenStats` | Pure seeded `StdGen` interpreter driving editor-time `#genstats` |
 
-### Runtime `Tuning` with kernel-checked support invariance
+Recursive polymorphic generators can use `Choice.boundedFix` or `MonadChoice.defer` to delay
+recursive edges in strict monads (`Hegel.Gen`, `Model.StatGen`) while staying definitionally
+transparent in `Model.Support`, `Model.Dist`, and `Model.CostDist`.
+
+### Runtime `Tuning` and `Tuning.Schema` with kernel-checked support invariance
 
 `Tuning` stores affine depth-dependent weights `(base, slope)` evaluated as
-`max base 1 + depth * slope` (`Tuning.weight_pos` proves `0 < θ.weight i d`). Because every branch
-retains positive weight, `Model.support_frequencyTuned_eq_oneOf` proves in Lean's kernel that
-changing `Tuning` never alters the generator's support. Thus `hillClimbTuning` (or an external
-agent editing `Tuning.toJson`/`Tuning.fromJson?`) can optimize empirical objectives like diversity
-or tree depth while preserving soundness and completeness proofs (see `Tests/Model.lean`).
+`max base 1 + depth * slope` (`Tuning.weight_pos` proves `0 < θ.weight i d`). For multi-site
+generators, `Tuning.Schema.ofSites` assigns contiguous offsets to named `Tuning.Site` entries
+consumed via `Choice.frequencyAt`, with human-readable (`Schema.render`) and JSON (`Schema.toJson`)
+summaries. Because every branch retains positive weight, `Model.support_frequencyTuned_eq_oneOf`
+and `Model.Dist.totalMass_frequencyTuned` prove in Lean's kernel that changing `Tuning` never
+alters a generator's support or breaks almost-sure termination. Thus `hillClimbTuning` (or an
+external agent editing `Tuning.toJson`/`Tuning.fromJson?`) can optimize empirical objectives like
+diversity or tree depth while preserving formal proofs (see `Tests/Model.lean`).
 
 ### Inspecting and verifying generators
 
 - **Editor-time `#genstats`**: `#genstats (draws := 500) (seed := 7) myGen` runs `Model.StatGen`
-  in `#eval` (no native library needed), automatically derives structural constructor-count sizes
-  and head-constructor histograms for plain inductives, and formats output with `Nat`-only
-  arithmetic so it is testable under `#guard_msgs`.
+  in `#eval` (no native library needed, no module-environment pollution), uses O(1) built-in sizes
+  for standard types (`Nat`, `Int`, `String`, `List`, `Array`, `ByteArray`, `Fin`, `Vector`) and
+  inline structural constructor-count sizes / head-constructor histograms for recursive and
+  multi-constructor inductives (with optional `(size := ...)` and `(category := ...)` overrides),
+  formatting output with `Nat`-only arithmetic so it is testable under `#guard_msgs`.
 - **Runtime `genStats`**: `genStats "label" myHegelGen 200` produces the same `GenStats.Report`
-  (text + JSON) from real `libhegel` samples.
+  (text + JSON) from real `libhegel` samples via `samplesWithStats`, including exact discard and
+  overrun counts.
 - **`checkGenerator` / `checkGeneratorProp`**: tests that every generated value satisfies a support
   predicate, shrinking and replaying violations while tracking user metrics as features.
 - **`checkStrategy`**: checks a generator against a property's `assume` domain in an isolated

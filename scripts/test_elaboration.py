@@ -44,6 +44,14 @@ structure Missing where
   evidence : p
   deriving Arbitrary
 ''', 'Decidable'),
+    ('spec_check_undecidable', '''axiom undecidableSpec (n : Nat) (h : ∃ k : Nat, k * k = n) : n ≥ 0
+example : Property Unit := spec_check% undecidableSpec
+''', 'is not Decidable'),
+    ('spec_check_type_param', '''axiom polySpec {α : Type} (x : α) : x = x
+example : Property Unit := spec_check% polySpec
+''', 'type parameter'),
+    ('spec_check_not_prop', '''example : Property Unit := spec_check% (42 : Nat)
+''', 'is not a proof of a proposition'),
 ]
 with tempfile.TemporaryDirectory(prefix='elaboration-', dir=ROOT / '.lake') as d:
     for name, code, expected in CASES:

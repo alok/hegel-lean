@@ -10,3 +10,4 @@ import Hegel.Property.Fork
 import Hegel.Replay
 import Hegel.Deriving
 import Hegel.Testing
+import Hegel.SpecCheck

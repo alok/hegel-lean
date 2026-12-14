@@ -174,8 +174,8 @@ must use suitable synchronization, and clone creation must occur in a consistent
 
 See the [v1 validation record](docs/validation.md) for suite coverage and the concrete audit fixes.
 The [v2 validation details](docs/lean-integration.md#validation) cover deriving, proof-carrying
-shrinking, test registration, and downstream Lake use. The [November 30 maintenance record](docs/maintenance-2026-11-30.md)
-covers the libhegel 0.53.2 compatibility tests, evaluation counts and shrinking results.
+shrinking, test registration, and downstream Lake use. The [December 14 maintenance record](docs/maintenance-2026-12-14.md)
+covers the libhegel 0.53.6 discovery improvement and the observation-phase compatibility blocker.
 
 `lake test` executes the real pinned engine. Tests cover bounds, enumeration, native recursion,
 shrinking minima, exact replay, persistence, source identities, cleanup, pool lifecycle,

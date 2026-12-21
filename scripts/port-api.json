@@ -1659,7 +1659,7 @@
   ],
   "verification": {
     "frontendVersion": "2.0.0",
-    "leanVersion": "4.36.0",
+    "leanVersion": "4.37.1",
     "engineVersion": "0.43.1",
     "localPlatform": "macOS arm64",
     "commands": [

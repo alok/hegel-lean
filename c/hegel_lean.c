@@ -38,6 +38,10 @@ typedef struct output_state {
     pthread_mutex_t lock;
     char *data;
     size_t len;
+    /* The engine's record of the last observed case, kept only when a caller asks for it. */
+    bool keep_record;
+    char *record;
+    size_t record_len, record_capacity;
 } output_state;
 struct hegel_lean_session {
     hegel_context_t *ctx;
@@ -104,7 +108,8 @@ static void release_session(session *s) {
     hegel_context_free(s->ctx);
     s->ctx = NULL; s->run = NULL; s->settings = NULL;
     if (s->output && atomic_fetch_sub(&s->output->refs, 1) == 1) {
-        pthread_mutex_destroy(&s->output->lock); free(s->output->data); free(s->output);
+        pthread_mutex_destroy(&s->output->lock);
+        free(s->output->data); free(s->output->record); free(s->output);
     }
     s->output = NULL;
 }
@@ -459,8 +464,30 @@ LEAN_EXPORT lean_obj_res lean_hegel_event_value(b_lean_obj_arg handle, double va
     CHECK(hegel_event_value(s->ctx, s->tc, value, hegel_lean_view(label))); return unit_ok();
 }
 
-static void discard_observation(void *data, const char *line, size_t len) {
-    (void)data; (void)line; (void)len;
+static void receive_observation(void *data, const char *line, size_t len) {
+    output_state *output = data;
+    static const char suffix[] = "\"type\":\"test_case\"}";
+    size_t end = sizeof suffix - 1;
+    while (len && (line[len - 1] == '\n')) --len;
+    /* The engine sends other records on this channel too, such as one at the end of a run. */
+    if (!output->keep_record || len < end || memcmp(line + len - end, suffix, end) != 0) return;
+    if (len > output->record_capacity) {
+        char *buffer = realloc(output->record, len);
+        if (!buffer) lean_internal_panic_out_of_memory();
+        output->record = buffer; output->record_capacity = len;
+    }
+    memcpy(output->record, line, len); output->record_len = len;
+}
+LEAN_EXPORT lean_obj_res lean_hegel_keep_records(b_lean_obj_arg handle) {
+    SESSION();
+    if (s->run || s->is_clone)
+        return error_value(HEGEL_E_INVALID_ARG, "Records are kept from the start of a run");
+    s->output->keep_record = true; return unit_ok();
+}
+LEAN_EXPORT lean_obj_res lean_hegel_record(b_lean_obj_arg handle) {
+    SESSION();
+    return lean_io_result_mk_ok(
+        lean_mk_string_from_bytes(s->output->record ? s->output->record : "", s->output->record_len));
 }
 static pthread_once_t strict_panic_once = PTHREAD_ONCE_INIT;
 static void enable_strict_panics(void) { lean_set_exit_on_panic(true); }
@@ -473,7 +500,7 @@ LEAN_EXPORT lean_obj_res lean_hegel_start_run(b_lean_obj_arg handle) {
     CHECK(hegel_settings_set_observability_phases(s->ctx, s->settings,
         HEGEL_PHASE_ALL & ~HEGEL_PHASE_SHRINK));
     CHECK(hegel_run_start(s->ctx, s->settings, silent_output, s->output, &s->run));
-    CHECK(hegel_run_set_observability_callback(s->ctx, s->run, discard_observation, NULL));
+    CHECK(hegel_run_set_observability_callback(s->ctx, s->run, receive_observation, s->output));
     return unit_ok();
 }
 LEAN_EXPORT lean_obj_res lean_hegel_clone(b_lean_obj_arg handle) {

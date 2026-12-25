@@ -464,15 +464,20 @@ def Report.renderAuto (report : Report) : IO String := do
 def Report.throwOnFailure (report : Report) : IO Unit :=
   unless report.isSuccess do throw (IO.userError report.render)
 
-private def engineIO (action : EIO Internal.EngineError α) : IO α :=
+def Internal.engineIO (action : EIO Internal.EngineError α) : IO α :=
   action.adapt (IO.userError ∘ toString)
 
-private def newSession (name : String) (settings : Settings) : IO Internal.Session.type := do
+open Internal (engineIO)
+
+/-- Open and start a run. With `keepRecords`, `Internal.record` returns each case's observation. -/
+def Internal.newSession (name : String) (settings : Settings) (keepRecords : Bool := false) :
+    IO Internal.Session.type := do
   let session ← engineIO <| Internal.openSession settings.maxExamples (settings.seed.getD 0)
     settings.seed.isSome (settings.database.map toString |>.getD "") name
     settings.reportMultipleFailures settings.phaseMask settings.healthCheckMask
   try
     engineIO (settings.configure session)
+    if keepRecords then engineIO (Internal.keepRecords session)
     engineIO (Internal.startRun session)
     return session
   catch e =>
@@ -517,7 +522,8 @@ private def failureText (origin message : String) : String × String :=
     | _ => detail
   (summary, detail)
 
-private def execute (session : Internal.Session.type) (property : Property Unit)
+/-- Run the property once on the session's live case and report the result to the engine. -/
+def Internal.execute (session : Internal.Session.type) (property : Property Unit)
     (settings : Settings) (traceObservations : Bool := false) : IO CaseResult := do
   let context ← Property.Context.new session settings traceObservations
   let result ← Property.runInContext context property
@@ -553,10 +559,10 @@ private def execute (session : Internal.Session.type) (property : Property Unit)
 /-- Replay a recorded choice sequence once, returning observations from that exact execution. -/
 def replay (blob : String) (property : Property Unit) (settings : Settings := {}) :
     IO CaseResult := do
-  let session ← newSession "replay" { settings with database := none }
+  let session ← Internal.newSession "replay" { settings with database := none }
   try
     engineIO (Internal.replay session blob)
-    execute session property settings
+    Internal.execute session property settings
   finally engineIO (Internal.close session)
 
 private def caseStatusOpenPBTStats : CaseStatus → String
@@ -611,7 +617,7 @@ def checkWithSink (name : String) (property : Property Unit)
   let traceObservations := settings.observationsDir.isSome || sink?.isSome
   let runStartSecs ← if traceObservations then currentUnixSecs else pure 0.0
   try
-    let session ← newSession name settings
+    let session ← Internal.newSession name settings
     try
       let baseHowGenerated :=
         if settings.phases == #[.reuse] then "reuse"
@@ -642,7 +648,7 @@ def checkWithSink (name : String) (property : Property Unit)
           | 6 => "replay"
           | _ => if inShrink then "shrink" else baseHowGenerated
         let startedNanos ← if traceObservations then IO.monoNanosNow else pure 0
-        let result ← execute session property settings traceObservations
+        let result ← Internal.execute session property settings traceObservations
         let elapsedNanos ← if traceObservations then pure ((← IO.monoNanosNow) - startedNanos) else pure 0
         evaluations := evaluations + 1
         if isReplay then stats := { stats with confirmations := stats.confirmations + 1 }
@@ -788,7 +794,7 @@ def checkWithSink (name : String) (property : Property Unit)
               origin, blob, message := toString error, annotations := #[]
               evidence := .diverged (.invalidReplayBlob (toString error)) }
           | .ok () =>
-            let replayed ← (execute session property settings).toBaseIO
+            let replayed ← (Internal.execute session property settings).toBaseIO
             match replayed with
             | .error error =>
               outcome := .error
@@ -926,14 +932,14 @@ def samplesWithStats (count : Nat) (gen : Gen α) (settings : Settings := {}) :
   let config := { settings with
     maxExamples := count.toUInt64, database := none, databaseKey := none
     phases := #[.generate] }
-  let session ← newSession "samples" config
+  let session ← Internal.newSession "samples" config
   try
     let mut values := #[]
     let mut discarded := 0
     let mut overruns := 0
     while ← engineIO (Internal.next session) do
       let observed ← IO.mkRef (none : Option α)
-      let result ← execute session (do observed.set (some (← Property.draw gen))) config
+      let result ← Internal.execute session (do observed.set (some (← Property.draw gen))) config
       match result.status with
       | .passed =>
         let some value ← observed.get | throw (IO.userError "Sampling produced no value")
@@ -954,12 +960,12 @@ def samples (count : Nat) (gen : Gen α) (settings : Settings := {}) : IO (Array
 def sample (gen : Gen α) (settings : Settings := {}) : IO α := do
   let config := { settings with
     maxExamples := 1, database := none, databaseKey := none, phases := #[.generate] }
-  let session ← newSession "sample" config
+  let session ← Internal.newSession "sample" config
   try
     unless ← engineIO (Internal.next session) do
       throw (IO.userError "sample: engine produced no test case")
     let observed ← IO.mkRef (none : Option α)
-    let result ← execute session (do observed.set (some (← Property.draw gen))) config
+    let result ← Internal.execute session (do observed.set (some (← Property.draw gen))) config
     match result.status with
     | .passed =>
       let some value ← observed.get | throw (IO.userError "Sampling produced no value")

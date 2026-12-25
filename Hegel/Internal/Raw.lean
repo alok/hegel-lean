@@ -96,11 +96,35 @@ structure NativePoolEvent where
 @[extern "lean_hegel_drain_pool_events"]
 opaque drainPoolEvents (s : @& Session.type) : EIO EngineError (Array NativePoolEvent)
 
+/-- Keep the engine's observation record of each case. Call before `startRun`. -/
+@[extern "lean_hegel_keep_records"]
+opaque keepRecords (s : @& Session.type) : EIO EngineError Unit
+/-- The last kept record, as JSON. A case's record exists once `next` has moved past it. -/
+@[extern "lean_hegel_record"]
+opaque record (s : @& Session.type) : EIO EngineError String
+
 @[extern "lean_hegel_output"]
 opaque output (s : @& Session.type) : EIO EngineError String
 /-- What the live case is for: 1 explicit, 2 reuse, 3 generate, 4 target, 5 shrink, 6 re-running a
 failure the engine already found; 0 before the first phase. -/
 @[extern "lean_hegel_phase"]
 opaque phase (s : @& Session.type) : EIO EngineError UInt32
+
+/-- How many branch counters instrumented code brought into this process. -/
+@[extern "lean_hegel_coverage_counters"]
+opaque coverageCounters : EIO EngineError Nat
+@[extern "lean_hegel_coverage_forget"]
+opaque coverageForget : EIO EngineError Unit
+@[extern "lean_hegel_coverage_reset"]
+opaque coverageReset : EIO EngineError Unit
+/-- How many counters the case since the last reset moved, and the features that no case since the
+last forget had reached. A feature is a counter with a hit-count bucket. -/
+@[extern "lean_hegel_coverage_commit"]
+opaque coverageCommit : EIO EngineError (Nat × Array Nat)
+/-- How many cases since the last forget reached the rarest of these features. -/
+@[extern "lean_hegel_coverage_rarity"]
+opaque coverageRarity (features : @& Array Nat) : EIO EngineError Nat
+@[extern "lean_hegel_coverage_comparisons"]
+opaque coverageComparisons : EIO EngineError (Array UInt64)
 
 end Hegel.Internal

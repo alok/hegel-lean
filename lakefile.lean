@@ -41,7 +41,7 @@ lean_exe hegel_tests where
   root := `Tests.Main
 
 lean_lib Tests where
-  roots := #[`Tests.MacIver, `Tests.Generators, `Tests.Reporting, `Tests.Stateful, `Tests.Safety, `Tests.Concurrency, `Tests.Replay, `Tests.LeanFeatures, `Tests.Registered, `Tests.SpecCheck, `Tests.Observability, `Tests.Model, `Tests.FuzzHarness]
+  roots := #[`Tests.MacIver, `Tests.Generators, `Tests.Reporting, `Tests.Stateful, `Tests.Safety, `Tests.Concurrency, `Tests.Replay, `Tests.LeanFeatures, `Tests.Registered, `Tests.SpecCheck, `Tests.Observability, `Tests.Model, `Tests.FuzzHarness, `Tests.CoverageProbes]
 
 lean_exe hegel_examples where
   root := `Examples.Main
@@ -54,6 +54,18 @@ lean_exe hegel_adjacent_sweep where
 
 lean_exe hegel_discovery_sweep where
   root := `Tests.DiscoverySweep
+
+/-- Code under test for the guided-search tests, compiled with branch counters. -/
+lean_lib CoverageTargets where
+  roots := #[`Tests.CoverageTargets]
+  moreLeancArgs := #["-fsanitize-coverage=inline-8bit-counters,trace-cmp",
+    "-include", (__dir__ / "c" / "hegel_instrument.h").toString]
+
+lean_exe hegel_coverage_tests where
+  root := `Tests.CoverageMain
+
+lean_exe hegel_coverage_sweep where
+  root := `Tests.CoverageSweep
 
 lean_exe hegel_generator_tests where
   root := `Tests.GeneratorsMain

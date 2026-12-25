@@ -16,7 +16,8 @@ private def settings (seed : UInt64) (cases : UInt64 := 20000) : Settings :=
 private def everyChoice : Gen (Int × Int × Bool × List Float × ByteArray × String × List Nat) := do
   return (← Gen.int (-(2 ^ 200)) (2 ^ 200), ← Gen.int (-300) 300, ← Gen.bool,
     -- The second range is mostly numbers whose decimal form starts as negative zero's does.
-    [← Gen.float, ← Gen.float { min := -0.09, max := 0 }],
+    [← Gen.float,
+      ← Gen.float { min := -0.09, max := 0, allowNaN := false, allowInfinity := false }],
     ← Gen.bytes 0 20, ← Gen.text { maxSize := 8 }, ← Gen.list (Gen.nat 0 70000) 0 5)
 
 private def sameValue (a b : Int × Int × Bool × List Float × ByteArray × String × List Nat) : Bool :=

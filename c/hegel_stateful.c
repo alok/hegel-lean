@@ -212,13 +212,12 @@ LEAN_EXPORT lean_obj_res lean_hegel_pool_size(b_lean_obj_arg pool) {
     return lean_io_result_mk_ok(lean_usize_to_nat(size));
 }
 
-static bool cstring_array(b_lean_obj_arg array, const char **out) {
+static bool has_embedded_nul(b_lean_obj_arg array) {
     for (size_t i = 0; i < lean_array_size(array); ++i) {
         lean_object *str = lean_array_get_core(array, i);
-        if (memchr(lean_string_cstr(str), 0, lean_string_size(str) - 1)) return false;
-        out[i] = lean_string_cstr(str);
+        if (memchr(lean_string_cstr(str), 0, lean_string_size(str) - 1)) return true;
     }
-    return true;
+    return false;
 }
 LEAN_EXPORT lean_obj_res lean_hegel_machine_new(b_lean_obj_arg handle, b_lean_obj_arg names,
     b_lean_obj_arg groups, b_lean_obj_arg weights, b_lean_obj_arg invariants, b_lean_obj_arg always,
@@ -228,28 +227,32 @@ LEAN_EXPORT lean_obj_res lean_hegel_machine_new(b_lean_obj_arg handle, b_lean_ob
     if (!n || lean_array_size(groups) != n || lean_array_size(weights) != n ||
         lean_array_size(always) != k)
         return hegel_lean_error(HEGEL_E_INVALID_ARG, "Invalid state machine array lengths");
-    const char **ns = calloc(n, sizeof(*ns)), **is = calloc(k ? k : 1, sizeof(*is));
-    int64_t *gs = calloc(n, sizeof(*gs)); double *ws = calloc(n, sizeof(*ws));
-    bool *as = calloc(k ? k : 1, sizeof(*as));
+    if (has_embedded_nul(names) || has_embedded_nul(invariants))
+        return hegel_lean_error(HEGEL_E_INVALID_ARG, "Embedded NUL in state machine name");
     machine_handle *m = calloc(1, sizeof(*m));
-    if (!ns || !is || !gs || !ws || !as || !m) {
-        free(ns); free(is); free(gs); free(ws); free(as); free(m);
-        return hegel_lean_error(HEGEL_E_INTERNAL, "Could not allocate state machine");
-    }
-    bool valid_names = cstring_array(names, ns) && cstring_array(invariants, is);
-    for (size_t i = 0; i < n; ++i) {
-        gs[i] = (int64_t)lean_unbox_uint64(lean_array_get_core(groups, i));
-        ws[i] = lean_unbox_float(lean_array_get_core(weights, i));
-    }
-    for (size_t i = 0; i < k; ++i) as[i] = lean_unbox(lean_array_get_core(always, i));
+    if (!m) return hegel_lean_error(HEGEL_E_INTERNAL, "Could not allocate state machine");
+    hegel_context_t *ctx = hegel_lean_context(s);
+    hegel_test_case_t *tc = hegel_lean_test_case(s);
     int64_t count = 0;
-    hegel_result_t rc = valid_names ? hegel_new_state_machine(hegel_lean_context(s),
-        hegel_lean_test_case(s), ns, gs, ws, n, is, as, k, (int64_t)min_workers,
-        (int64_t)max_workers, (int64_t)steps, &m->ptr, &count) : HEGEL_E_INVALID_ARG;
-    free(ns); free(is); free(gs); free(ws); free(as);
-    if (rc != HEGEL_OK) { free(m);
-        return valid_names ? hegel_lean_engine_error(s, rc) :
-            hegel_lean_error(rc, "Embedded NUL in state machine name"); }
+    hegel_result_t rc = hegel_new_state_machine(ctx, tc, (int64_t)min_workers,
+        (int64_t)max_workers, (int64_t)steps, &m->ptr);
+    for (size_t i = 0; rc == HEGEL_OK && i < n; ++i) {
+        int64_t group = (int64_t)lean_unbox_uint64(lean_array_get_core(groups, i));
+        rc = hegel_state_machine_add_rule(ctx, tc, m->ptr,
+            hegel_lean_view(lean_array_get_core(names, i)),
+            lean_unbox_float(lean_array_get_core(weights, i)), &group, 1);
+    }
+    for (size_t i = 0; rc == HEGEL_OK && i < k; ++i)
+        rc = hegel_state_machine_add_invariant(ctx, tc, m->ptr,
+            hegel_lean_view(lean_array_get_core(invariants, i)),
+            lean_unbox(lean_array_get_core(always, i)));
+    if (rc == HEGEL_OK) rc = hegel_state_machine_start(ctx, tc, m->ptr, &count);
+    if (rc != HEGEL_OK) {
+        /* Read the diagnostic before the release call can overwrite it. */
+        lean_object *failed = hegel_lean_engine_error(s, rc);
+        if (m->ptr) hegel_state_machine_free(ctx, m->ptr);
+        free(m); return failed;
+    }
     m->cleanup = hegel_context_new(); m->family = hegel_lean_family(s);
     pthread_once(&classes_once, init_classes);
     lean_object *pair = lean_alloc_ctor(0, 2, 0);
@@ -273,9 +276,16 @@ static lean_object *optional_index(int64_t n) {
     return some;
 }
 LEAN_EXPORT lean_obj_res lean_hegel_machine_group(b_lean_obj_arg handle, b_lean_obj_arg machine) {
-    MACHINE(); int64_t n;
-    CALL(hegel_state_machine_next_group(hegel_lean_context(s), hegel_lean_test_case(s), m->ptr, &n));
-    return lean_io_result_mk_ok(optional_index(n));
+    MACHINE(); int64_t n, active;
+    CALL(hegel_state_machine_next_group(hegel_lean_context(s), hegel_lean_test_case(s), m->ptr,
+        &n, &active));
+    if (n == HEGEL_STATE_MACHINE_DONE) return lean_io_result_mk_ok(lean_box(0));
+    lean_object *pair = lean_alloc_ctor(0, 2, 0);
+    lean_ctor_set(pair, 0, lean_uint64_to_nat(n));
+    lean_ctor_set(pair, 1, lean_uint64_to_nat(active));
+    lean_object *some = lean_alloc_ctor(1, 1, 0);
+    lean_ctor_set(some, 0, pair);
+    return lean_io_result_mk_ok(some);
 }
 LEAN_EXPORT lean_obj_res lean_hegel_machine_rule(b_lean_obj_arg handle, b_lean_obj_arg machine,
     uint64_t worker) {

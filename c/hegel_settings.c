@@ -26,7 +26,8 @@ LEAN_EXPORT lean_obj_res lean_hegel_configure(b_lean_obj_arg handle,
     SET(hegel_settings_set_show_statistics(ctx, settings, show_statistics));
     SET(hegel_settings_set_unbounded_choices(ctx, settings, unbounded_choices));
     SET(hegel_settings_set_print_blob(ctx, settings, print_blob));
-    if (has_key) SET(hegel_settings_set_database_key(ctx, settings, lean_string_cstr(key)));
+    hegel_string_t key_view = hegel_lean_view(key);
+    if (has_key) SET(hegel_settings_set_database_key(ctx, settings, &key_view));
 #undef SET
     return hegel_lean_unit_ok();
 }

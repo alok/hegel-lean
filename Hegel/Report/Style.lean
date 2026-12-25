@@ -44,7 +44,7 @@ def PhraseTable.english : PhraseTable := {
       (concerns.map (" (" ++ · ++ ")")).getD ""
   elidedBranches := fun n => s!"{n} {if n == 1 then "branch" else "branches"} passed"
   stored := fun key => "stored under " ++ key ++ "; replayed on the next run"
-  unreproducible := "Concurrent execution has no deterministic replay blob."
+  unreproducible := "The failure did not always reproduce, so it has no deterministic replay blob."
   stepOrigin := fun round worker group =>
     s!"round {round}, worker {worker}" ++ (group.map (" (" ++ · ++ ")")).getD "" }
 

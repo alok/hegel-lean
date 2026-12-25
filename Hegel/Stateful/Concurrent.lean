@@ -85,10 +85,10 @@ partial def run (bounds : Concurrency) (machine : Machine σ) : Property Unit :=
       | none =>
         Stateful.Internal.checkInvariants handle machine.invariants model true
         return
-      | some group =>
+      | some (group, active) =>
         round := round + 1
         let label := ((groupNames[group]?).join).getD anonymousGroup
-        Property.annotate s!"Round {round}, group {label}, workers {workers}"
+        Property.annotate s!"Round {round}, group {label}, workers {active}"
         let actions := (Array.range workers).map fun worker => do
           Stateful.Internal.roundSpan do
             let rejected ← Stateful.Internal.workerRound handle worker fun index => do

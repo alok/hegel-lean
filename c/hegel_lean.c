@@ -31,6 +31,10 @@ typedef struct output_state {
     atomic_uint refs;
     atomic_uint phase;
     atomic_bool suppress_verbose;
+    /* True while the engine itself runs, inside hegel_next_test_case. The bridge always asks for
+       verbose output, to read the phase markers, so a case also prints its own trace: that comes
+       from the calls that draw or complete it, never from here. */
+    atomic_bool engine_running;
     pthread_mutex_t lock;
     char *data;
     size_t len;
@@ -48,6 +52,8 @@ struct hegel_lean_session {
     bool is_clone;
     family_state *shared_family;
     output_state *output;
+    /* Whether the live case is the engine re-running a failure it already found. */
+    bool replaying;
     resource_entry *resources;
     pool_event *events_head, *events_tail;
 };
@@ -60,7 +66,8 @@ static lean_object *error_value(int code, const char *message) {
     return lean_io_result_mk_error(e);
 }
 static lean_object *engine_error(session *s, hegel_result_t rc) {
-    return error_value(rc, hegel_context_last_error(s->ctx));
+    hegel_string_t message = hegel_context_last_error(s->ctx);
+    return error_value(rc, message.len ? message.data : NULL);
 }
 static lean_object *unit_ok(void) { return lean_io_result_mk_ok(lean_box(0)); }
 static void release_collections(session *s) {
@@ -150,6 +157,8 @@ void hegel_lean_set_suppress_verbose(session *s, bool suppress) {
     if (s->output)
         atomic_store_explicit(&s->output->suppress_verbose, suppress, memory_order_release);
 }
+/* Phase codes of `Hegel.Internal.phase`. */
+enum { PHASE_SHRINK = 5, PHASE_REPLAY = 6 };
 static void silent_output(void *data, const char *line, size_t len) {
     output_state *output = data;
     if (!output) return;
@@ -166,11 +175,14 @@ static void silent_output(void *data, const char *line, size_t len) {
         if (code != 0)
             atomic_store_explicit(&output->phase, code, memory_order_release);
         is_verbose_only = true;
-    } else if ((len >= 14 && memcmp(line, "Ending phase: ", 14) == 0) ||
-               (len == 17 && memcmp(line, "Running test case", 17) == 0)) {
+    } else if (len >= 14 && memcmp(line, "Ending phase: ", 14) == 0) {
+        /* Only the final replay of each failure runs outside a phase. */
+        atomic_store_explicit(&output->phase, PHASE_REPLAY, memory_order_release);
+        is_verbose_only = true;
+    } else if (len == 17 && memcmp(line, "Running test case", 17) == 0) {
         is_verbose_only = true;
     }
-    if (is_verbose_only &&
+    if ((is_verbose_only || !atomic_load_explicit(&output->engine_running, memory_order_acquire)) &&
         atomic_load_explicit(&output->suppress_verbose, memory_order_acquire))
         return;
     pthread_mutex_lock(&output->lock);
@@ -195,6 +207,7 @@ LEAN_EXPORT lean_obj_res lean_hegel_open(uint64_t cases, uint64_t seed, uint8_t 
     atomic_init(&s->output->refs, 1);
     atomic_init(&s->output->phase, 0);
     atomic_init(&s->output->suppress_verbose, false);
+    atomic_init(&s->output->engine_running, false);
     pthread_mutex_init(&s->output->lock, NULL);
     hegel_result_t rc;
 #define SET(expr) do { rc = (expr); if (rc != HEGEL_OK) goto fail; } while (0)
@@ -202,8 +215,9 @@ LEAN_EXPORT lean_obj_res lean_hegel_open(uint64_t cases, uint64_t seed, uint8_t 
     SET(hegel_settings_set_backend(s->ctx, s->settings, HEGEL_BACKEND_DEFAULT));
     SET(hegel_settings_set_test_cases(s->ctx, s->settings, cases));
     SET(hegel_settings_set_seed(s->ctx, s->settings, seed, has_seed));
-    SET(hegel_settings_set_database(s->ctx, s->settings, lean_string_cstr(database)));
-    SET(hegel_settings_set_database_key(s->ctx, s->settings, lean_string_cstr(key)));
+    hegel_string_t database_view = hegel_lean_view(database), key_view = hegel_lean_view(key);
+    SET(hegel_settings_set_database(s->ctx, s->settings, &database_view));
+    SET(hegel_settings_set_database_key(s->ctx, s->settings, &key_view));
     SET(hegel_settings_set_report_multiple_failures(s->ctx, s->settings, multiple));
     SET(hegel_settings_set_phases(s->ctx, s->settings, phases));
     SET(hegel_settings_set_suppress_health_check(s->ctx, s->settings, suppress));
@@ -228,9 +242,18 @@ LEAN_EXPORT lean_obj_res lean_hegel_next(b_lean_obj_arg handle) {
     SESSION();
     /* next requires a completed case; do not discard a live one on API misuse. */
     hegel_test_case_t *tc = NULL;
-    CHECK(hegel_next_test_case(s->ctx, s->run, &tc));
-    release_case(s); s->tc = tc;
+    atomic_store_explicit(&s->output->engine_running, true, memory_order_release);
+    hegel_result_t next_rc = hegel_next_test_case(s->ctx, s->run, &tc);
+    atomic_store_explicit(&s->output->engine_running, false, memory_order_release);
+    CHECK(next_rc);
+    release_case(s); s->tc = tc; s->replaying = false;
     if (tc) {
+        /* Before the search uses a failure, the engine re-runs it several times to check that it
+           is deterministic, without leaving the phase that found it. It records an observation of
+           every case in an observed phase except those replays, which is how to tell them apart. */
+        bool observed = false;
+        CHECK(hegel_test_case_wants_observation(s->ctx, tc, &observed));
+        s->replaying = !observed;
         s->family = atomic_fetch_add(&next_family, 1);
         s->shared_family = calloc(1, sizeof(family_state));
         if (!s->shared_family) lean_internal_panic_out_of_memory();
@@ -239,17 +262,20 @@ LEAN_EXPORT lean_obj_res lean_hegel_next(b_lean_obj_arg handle) {
     return lean_io_result_mk_ok(lean_box(tc != NULL));
 }
 LEAN_EXPORT lean_obj_res lean_hegel_complete(b_lean_obj_arg handle, uint32_t status,
-    b_lean_obj_arg origin) {
-    CASE(); CSTRING(origin);
+    b_lean_obj_arg origin, b_lean_obj_arg summary, b_lean_obj_arg detail) {
+    CASE();
     if (s->is_clone) return error_value(HEGEL_E_INVALID_ARG, "Only the root completes a case");
-    CHECK(hegel_mark_complete(s->ctx, s->tc, status,
-          status == HEGEL_STATUS_INTERESTING ? lean_string_cstr(origin) : NULL));
+    bool failed = status == HEGEL_STATUS_INTERESTING;
+    hegel_string_t origin_view = hegel_lean_view(origin), summary_view = hegel_lean_view(summary),
+        detail_view = hegel_lean_view(detail);
+    CHECK(hegel_mark_complete(s->ctx, s->tc, status, failed ? &origin_view : NULL,
+          failed ? &summary_view : NULL, failed ? &detail_view : NULL));
     release_case(s); return unit_ok();
 }
 LEAN_EXPORT lean_obj_res lean_hegel_replay(b_lean_obj_arg handle, b_lean_obj_arg blob) {
     SESSION(); CSTRING(blob);
     if (s->tc) return error_value(HEGEL_E_NOT_COMPLETE, "Complete the current case before replay");
-    CHECK(hegel_test_case_from_blob(s->ctx, s->settings, lean_string_cstr(blob),
+    CHECK(hegel_test_case_from_blob(s->ctx, s->settings, hegel_lean_view(blob),
                                   silent_output, s->output, &s->tc));
     s->family = atomic_fetch_add(&next_family, 1);
     s->shared_family = calloc(1, sizeof(family_state));
@@ -262,7 +288,7 @@ LEAN_EXPORT lean_obj_res lean_hegel_result(b_lean_obj_arg handle) {
     hegel_run_result_t *r = NULL;
     hegel_failure_t *f = NULL;
     hegel_run_status_t status;
-    const char *message = NULL;
+    const hegel_string_t *message = NULL;
     size_t count;
     lean_object *failures = lean_mk_empty_array();
     hegel_result_t rc;
@@ -272,19 +298,22 @@ LEAN_EXPORT lean_obj_res lean_hegel_result(b_lean_obj_arg handle) {
     READ(hegel_run_result_error(s->ctx, r, &message));
     READ(hegel_run_result_failure_count(s->ctx, r, &count));
     for (size_t i = 0; i < count; ++i) {
-        const char *origin = NULL, *blob = NULL;
+        hegel_string_t origin;
+        const hegel_string_t *blob = NULL, *caveat = NULL;
         READ(hegel_run_result_failure(s->ctx, r, i, &f));
         READ(hegel_failure_origin(s->ctx, f, &origin));
         READ(hegel_failure_reproduction_blob(s->ctx, f, &blob));
-        lean_object *pair = lean_alloc_ctor(0, 2, 0);
-        lean_ctor_set(pair, 0, lean_mk_string(origin ? origin : ""));
-        lean_ctor_set(pair, 1, lean_mk_string(blob ? blob : ""));
-        failures = lean_array_push(failures, pair);
+        READ(hegel_failure_caveat(s->ctx, f, &caveat));
+        lean_object *failure = lean_alloc_ctor(0, 3, 0);
+        lean_ctor_set(failure, 0, hegel_lean_copy(&origin));
+        lean_ctor_set(failure, 1, hegel_lean_copy(blob));
+        lean_ctor_set(failure, 2, hegel_lean_copy(caveat));
+        failures = lean_array_push(failures, failure);
         hegel_failure_free(s->ctx, f); f = NULL;
     }
     lean_object *out = lean_alloc_ctor(0, 3, 0);
     lean_ctor_set(out, 0, lean_unsigned_to_nat(status));
-    lean_ctor_set(out, 1, lean_mk_string(message ? message : ""));
+    lean_ctor_set(out, 1, hegel_lean_copy(message));
     lean_ctor_set(out, 2, failures);
     hegel_run_result_free(s->ctx, r);
     return lean_io_result_mk_ok(out);
@@ -296,10 +325,10 @@ fail: {
 #undef READ
 }
 LEAN_EXPORT lean_obj_res lean_hegel_version(void) {
-    const char *version = NULL;
+    hegel_string_t version;
     hegel_result_t rc = hegel_version(NULL, &version);
     if (rc != HEGEL_OK) return error_value(rc, "Cannot read Hegel version");
-    return lean_io_result_mk_ok(lean_mk_string(version));
+    return lean_io_result_mk_ok(hegel_lean_copy(&version));
 }
 LEAN_EXPORT lean_obj_res lean_hegel_boolean(b_lean_obj_arg handle, double p) {
     CASE(); bool value;
@@ -333,34 +362,35 @@ LEAN_EXPORT lean_obj_res lean_hegel_float(b_lean_obj_arg handle, double lo, doub
 }
 LEAN_EXPORT lean_obj_res lean_hegel_bytes(b_lean_obj_arg handle, uint64_t lo, uint64_t hi) {
     CASE(); hegel_generate_bytes_result_t value = {0};
-    CHECK(hegel_generate_bytes(s->ctx, s->tc, lo, hi, &value));
+    CHECK(hegel_generate_bytes(s->ctx, s->tc, lo, hegel_lean_max_size(hi), &value));
     lean_object *out = lean_alloc_sarray(1, value.len, value.len);
     memcpy(lean_sarray_cptr(out), value.data, value.len);
     hegel_generate_bytes_result_free(s->ctx, &value);
     return lean_io_result_mk_ok(out);
 }
 static lean_object *draw_string(session *s, hegel_string_generator_t *gen) {
-    hegel_generate_string_result_t value = {0};
+    hegel_owned_string_t value = {0};
     hegel_result_t rc = hegel_generate_string(s->ctx, s->tc, gen, &value);
     /* Preserve the error before free overwrites the context diagnostic. */
     lean_object *out = rc == HEGEL_OK ?
         lean_io_result_mk_ok(lean_mk_string_from_bytes(value.data, value.len)) : engine_error(s, rc);
-    hegel_generate_string_result_free(s->ctx, &value);
+    hegel_owned_string_free(s->ctx, &value);
     hegel_string_generator_free(s->ctx, gen);
     return out;
 }
 LEAN_EXPORT lean_obj_res lean_hegel_text(b_lean_obj_arg handle, uint64_t lo, uint64_t hi,
     uint32_t min_char, uint32_t max_char, b_lean_obj_arg codec) {
     CASE(); CSTRING(codec); hegel_string_generator_t *gen = NULL;
-    CHECK(hegel_string_generator_text(s->ctx, lo, hi, lean_string_cstr(codec),
-        min_char, max_char, NULL, 0, NULL, 0, NULL, 0, NULL, 0, &gen));
+    hegel_string_t codec_view = hegel_lean_view(codec), none = {0};
+    CHECK(hegel_string_generator_text(s->ctx, lo, hegel_lean_max_size(hi), &codec_view,
+        min_char, max_char, NULL, 0, NULL, 0, none, none, &gen));
     return draw_string(s, gen);
 }
 LEAN_EXPORT lean_obj_res lean_hegel_string(b_lean_obj_arg handle, uint32_t kind,
     b_lean_obj_arg arg, uint8_t flag, uint64_t limit) {
     CASE(); CSTRING(arg); hegel_string_generator_t *gen = NULL;
     switch (kind) {
-        case 0: CHECK(hegel_string_generator_regex(s->ctx, lean_string_cstr(arg), flag, NULL, &gen)); break;
+        case 0: CHECK(hegel_string_generator_regex(s->ctx, hegel_lean_view(arg), flag, NULL, &gen)); break;
         case 1: CHECK(hegel_string_generator_email(s->ctx, &gen)); break;
         case 2: CHECK(hegel_string_generator_url(s->ctx, &gen)); break;
         case 3: CHECK(hegel_string_generator_domain(s->ctx, limit, &gen)); break;
@@ -370,7 +400,7 @@ LEAN_EXPORT lean_obj_res lean_hegel_string(b_lean_obj_arg handle, uint32_t kind,
 }
 LEAN_EXPORT lean_obj_res lean_hegel_start_span(b_lean_obj_arg handle, b_lean_obj_arg name) {
     CASE(); CSTRING(name); uint64_t label;
-    CHECK(hegel_label_from_name(s->ctx, lean_string_cstr(name), &label));
+    CHECK(hegel_label_from_name(s->ctx, hegel_lean_view(name), &label));
     CHECK(hegel_start_span(s->ctx, s->tc, label)); return unit_ok();
 }
 LEAN_EXPORT lean_obj_res lean_hegel_stop_span(b_lean_obj_arg handle, uint8_t discard) {
@@ -380,7 +410,7 @@ LEAN_EXPORT lean_obj_res lean_hegel_collection(b_lean_obj_arg handle, uint64_t l
     CASE();
     collection_entry *p = calloc(1, sizeof(collection_entry));
     if (!p) return error_value(HEGEL_E_INTERNAL, "Could not allocate collection");
-    hegel_result_t rc = hegel_new_collection(s->ctx, s->tc, lo, hi, &p->value);
+    hegel_result_t rc = hegel_new_collection(s->ctx, s->tc, lo, hegel_lean_max_size(hi), &p->value);
     if (rc != HEGEL_OK) { free(p); return engine_error(s, rc); }
     p->id = ++s->next_id; p->next = s->collections; s->collections = p;
     return lean_io_result_mk_ok(lean_box_uint64(p->id));
@@ -415,20 +445,23 @@ LEAN_EXPORT lean_obj_res lean_hegel_collection_free(b_lean_obj_arg handle, uint6
 LEAN_EXPORT lean_obj_res lean_hegel_target(b_lean_obj_arg handle, double score,
     b_lean_obj_arg label) {
     CASE(); CSTRING(label);
-    CHECK(hegel_target(s->ctx, s->tc, score, lean_string_cstr(label))); return unit_ok();
+    CHECK(hegel_target(s->ctx, s->tc, score, hegel_lean_view(label))); return unit_ok();
 }
 LEAN_EXPORT lean_obj_res lean_hegel_event(b_lean_obj_arg handle, b_lean_obj_arg label) {
     CASE(); CSTRING(label);
-    CHECK(hegel_event(s->ctx, s->tc, lean_string_cstr(label))); return unit_ok();
+    CHECK(hegel_event(s->ctx, s->tc, hegel_lean_view(label))); return unit_ok();
 }
 LEAN_EXPORT lean_obj_res lean_hegel_event_value(b_lean_obj_arg handle, double value,
     b_lean_obj_arg label) {
     CASE(); CSTRING(label);
     if (!isfinite(value))
         return error_value(HEGEL_E_INVALID_ARG, "Non-finite value in hegel_event_value");
-    CHECK(hegel_event_value(s->ctx, s->tc, value, lean_string_cstr(label))); return unit_ok();
+    CHECK(hegel_event_value(s->ctx, s->tc, value, hegel_lean_view(label))); return unit_ok();
 }
 
+static void discard_observation(void *data, const char *line, size_t len) {
+    (void)data; (void)line; (void)len;
+}
 static pthread_once_t strict_panic_once = PTHREAD_ONCE_INIT;
 static void enable_strict_panics(void) { lean_set_exit_on_panic(true); }
 LEAN_EXPORT lean_obj_res lean_hegel_start_run(b_lean_obj_arg handle) {
@@ -436,7 +469,11 @@ LEAN_EXPORT lean_obj_res lean_hegel_start_run(b_lean_obj_arg handle) {
     if (s->run || !s->settings)
         return error_value(HEGEL_E_INVALID_ARG, "Run already started or cloned stream");
     pthread_once(&strict_panic_once, enable_strict_panics);
+    /* See `lean_hegel_next`. Shrinking has its own marker, so its cases need no records. */
+    CHECK(hegel_settings_set_observability_phases(s->ctx, s->settings,
+        HEGEL_PHASE_ALL & ~HEGEL_PHASE_SHRINK));
     CHECK(hegel_run_start(s->ctx, s->settings, silent_output, s->output, &s->run));
+    CHECK(hegel_run_set_observability_callback(s->ctx, s->run, discard_observation, NULL));
     return unit_ok();
 }
 LEAN_EXPORT lean_obj_res lean_hegel_clone(b_lean_obj_arg handle) {
@@ -519,5 +556,6 @@ LEAN_EXPORT lean_obj_res lean_hegel_output(b_lean_obj_arg handle) {
 LEAN_EXPORT lean_obj_res lean_hegel_phase(b_lean_obj_arg handle) {
     SESSION();
     uint32_t p = s->output ? atomic_load_explicit(&s->output->phase, memory_order_acquire) : 0;
+    if (s->replaying && p != 0 && p != PHASE_SHRINK) p = PHASE_REPLAY;
     return lean_io_result_mk_ok(lean_box_uint32(p));
 }

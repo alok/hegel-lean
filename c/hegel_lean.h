@@ -5,6 +5,21 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+/* A borrowed view of a Lean string, byte length included; Lean keeps it alive for the call. */
+static inline hegel_string_t hegel_lean_view(b_lean_obj_arg str) {
+    return (hegel_string_t){lean_string_cstr(str), lean_string_size(str) - 1};
+}
+/* Copies an optional engine string; absent strings become empty Lean strings. */
+static inline lean_object *hegel_lean_copy(const hegel_string_t *str) {
+    return str ? lean_mk_string_from_bytes(str->data, str->len) : lean_mk_string("");
+}
+
+/* The engine reserves one length for "use the default maximum". A caller who asked for exactly
+   that many elements means it as a bound, which no real case can reach, so pass "unbounded". */
+static inline uint64_t hegel_lean_max_size(uint64_t size) {
+    return size == HEGEL_MAX_SIZE_DEFAULT ? UINT64_MAX : size;
+}
+
 typedef struct hegel_lean_session session;
 session *hegel_lean_get_session(b_lean_obj_arg handle);
 /* NULL on success, otherwise an owned Lean EIO error result. */

@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "sourceCommit": "6b25365f6c6e2d9bbe6970a3eb892ba4c076e241",
-  "engineCommit": "9a130bfde99005504b0004428e047803ac18d3a0",
+  "engineCommit": "8b15d3dab89bf34fb7a78ae2378b0dd56551350f",
   "statusDefinitions": {
     "implemented_unverified": "Implementation written or actively being integrated; required semantic tests have not all passed.",
     "verified": "Listed tests passed against the implementation; notes state intentional adaptations.",
@@ -1660,8 +1660,8 @@
   "verification": {
     "frontendVersion": "2.0.0",
     "leanVersion": "4.37.1",
-    "engineVersion": "0.43.1",
-    "localPlatform": "macOS arm64",
+    "engineVersion": "0.53.10",
+    "localPlatform": "Linux x86-64",
     "commands": [
       "lake build hegel_tests hegel_examples hegel_lean_examples hegel_maciver_tests hegel_concurrency_tests hegel_panic_probe hegel_adjacent_sweep hegel_fuzz hegel_fuzz_harness",
       "lake test",

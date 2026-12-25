@@ -240,9 +240,29 @@ def run : IO Unit := do
       failure "concurrency/worker failure"]
     stepCount := some 1
   }
-  let report ← check "concurrent failures preserve observations" concurrentFailure settings
+  -- Concurrency alone does not make a failure nondeterministic: this one fails under every
+  -- schedule, so the engine confirms it, shrinks it, and hands back a blob that replays.
+  let steady ← check "concurrent failures that always reproduce" concurrentFailure settings
+  require (steady.outcome == .failed && steady.failures.size == 1) steady.render
+  let steadyAgain ← replay steady.failures[0]!.blob concurrentFailure settings
+  require (steadyAgain.status == .failed && steadyAgain.origin == "concurrency/worker failure")
+    s!"Deterministic concurrent failure did not replay: {reprStr steadyAgain}"
+  IO.println "ok: concurrent failure that always reproduces shrinks and replays"
+  -- Fail only on some executions of the same choices, as a race would.
+  let schedule ← IO.mkRef 0
+  let racyFailure := Hegel.Stateful.Concurrent.run (.fixed 2) {
+    initial := pure ()
+    rules := #[Hegel.Stateful.Concurrent.rule "failure" fun _ => do
+      annotate "observed on worker"
+      if (← io (schedule.modifyGet fun n => (n, n + 1))) % 7 < 3 then
+        failure "concurrency/worker failure"]
+    stepCount := some 1
+  }
+  let report ← check "concurrent failures preserve observations" racyFailure settings
   require (report.outcome == .nondeterministic && !report.failures.isEmpty) report.render
   require (report.failures[0]!.blob.isEmpty) "Nondeterministic failure must not claim a replay blob"
+  require (report.failures[0]!.evidence matches .observed _ && !report.message.isEmpty)
+    s!"Nondeterministic failure lost its evidence or the engine's caveat: {report.render}"
   require (report.failures[0]!.annotations.contains "observed on worker")
     "Concurrent failure lost the discovering execution journal"
   let indices := report.failures[0]!.notes.filterMap fun note => match note.kind with

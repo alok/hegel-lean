@@ -105,14 +105,16 @@ collects named tests into an exit code suitable for `lake test`.
 
 `Report.evaluations` counts body executions during generation and shrinking. Final reconstruction
 is separate. `Report.stats` distinguishes valid, rejected, and overrun executions, with optional
-explicit-replay accounting. Failures keep their stable origin, replay blob, final notes, and
+explicit-replay accounting. When the engine finds a failure it repeats the case several times to
+check that it reproduces: those executions are in `evaluations` and in `stats.confirmations`, are
+labeled `replay` in observations, and enter no other count, label, cover or feature. Failures keep their stable origin, replay blob, final notes, and
 structured trace.
 
 `FailureEvidenceStatus` distinguishes reconstructed counterexamples, replay divergence, skipped
 reconstruction, and failures observed in nondeterministic runs. `ReplayReason` explains unexpected
 success or discard, exhausted choices, changed origins, invalid blobs, reconstruction errors,
-missing data, and incompatible engine versions. A concurrent state-machine failure may have
-observed evidence without a deterministic replay blob.
+missing data, and incompatible engine versions. A failure that the engine also saw pass on the same
+choices, as a race can, has observed evidence and no replay blob.
 
 `Property.registerFinalizer` records per-case cleanup in reverse registration order.
 `Property.resource` acquires a value during setup and registers its release operation. Every

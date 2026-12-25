@@ -167,6 +167,9 @@ structure Stats where
   valid : Nat := 0
   invalid : Nat := 0
   overruns : Nat := 0
+  /-- Executions the engine made only to check that a failure it had already found reproduces.
+  They are not part of the search, so no other count or observability total includes them. -/
+  confirmations : Nat := 0
   replay : Option ReplayStats := none
   deriving Repr, BEq, Inhabited
 

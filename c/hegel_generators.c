@@ -78,17 +78,18 @@ LEAN_EXPORT lean_obj_res lean_hegel_calendar(b_lean_obj_arg handle, uint32_t kin
     lean_object *arr;
     if (kind == 0) {
         hegel_date_t out;
-        CHECK(hegel_generate_date(ctx, tc, date_fields(lo), date_fields(hi), &out));
+        CHECK(hegel_generate_date(ctx, tc, date_fields(lo), date_fields(hi), NULL, &out));
         arr = push_date(lean_mk_empty_array_with_capacity(lean_box(size)), out);
     } else if (kind == 1) {
         hegel_time_t out;
-        CHECK(hegel_generate_time(ctx, tc, time_fields(lo, 0), time_fields(hi, 0), &out));
+        CHECK(hegel_generate_time(ctx, tc, time_fields(lo, 0), time_fields(hi, 0),
+            HEGEL_PRECISION_NANOSECONDS, &out));
         arr = push_time(lean_mk_empty_array_with_capacity(lean_box(size)), out);
     } else {
         hegel_datetime_t out;
         hegel_datetime_t a = {date_fields(lo), time_fields(lo, 3)};
         hegel_datetime_t b = {date_fields(hi), time_fields(hi, 3)};
-        CHECK(hegel_generate_datetime(ctx, tc, a, b, &out));
+        CHECK(hegel_generate_datetime(ctx, tc, a, b, HEGEL_PRECISION_NANOSECONDS, &out));
         arr = push_time(push_date(lean_mk_empty_array_with_capacity(lean_box(size)),
             out.date), out.time);
     }
@@ -114,25 +115,24 @@ LEAN_EXPORT lean_obj_res lean_hegel_alphabet(b_lean_obj_arg handle, uint64_t lo,
     size_t nc = lean_array_size(categories), ne = lean_array_size(excluded);
     for (size_t i = 0; i < nc; i++) { CSTRING(lean_array_get_core(categories, i)); }
     for (size_t i = 0; i < ne; i++) { CSTRING(lean_array_get_core(excluded, i)); }
-    const char **cats = calloc(nc + 1, sizeof(char *));
-    const char **excs = calloc(ne + 1, sizeof(char *));
+    hegel_string_t *cats = calloc(nc + 1, sizeof(*cats)), *excs = calloc(ne + 1, sizeof(*excs));
     if (!cats || !excs) {
         free(cats); free(excs);
         return hegel_lean_error(HEGEL_E_INTERNAL, "Could not allocate category arrays");
     }
-    for (size_t i = 0; i < nc; i++) cats[i] = lean_string_cstr(lean_array_get_core(categories, i));
-    for (size_t i = 0; i < ne; i++) excs[i] = lean_string_cstr(lean_array_get_core(excluded, i));
+    for (size_t i = 0; i < nc; i++) cats[i] = hegel_lean_view(lean_array_get_core(categories, i));
+    for (size_t i = 0; i < ne; i++) excs[i] = hegel_lean_view(lean_array_get_core(excluded, i));
     hegel_string_generator_t *alphabet = NULL, *generator = NULL;
-    hegel_generate_string_result_t result = {0};
-    hegel_result_t rc = hegel_string_generator_text(ctx, lo, hi, lean_string_cstr(codec),
+    hegel_owned_string_t result = {0};
+    hegel_string_t codec_view = hegel_lean_view(codec);
+    hegel_result_t rc = hegel_string_generator_text(ctx, lo, hegel_lean_max_size(hi),
+        &codec_view,
         min_char, max_char, has_categories ? cats : NULL, nc, excs, ne,
-        (const uint8_t *)lean_string_cstr(included_chars), lean_string_size(included_chars) - 1,
-        (const uint8_t *)lean_string_cstr(excluded_chars), lean_string_size(excluded_chars) - 1,
-        &alphabet);
+        hegel_lean_view(included_chars), hegel_lean_view(excluded_chars), &alphabet);
     free(cats); free(excs);
     if (rc != HEGEL_OK) goto done;
     if (regex) {
-        rc = hegel_string_generator_regex(ctx, lean_string_cstr(pattern), full_match,
+        rc = hegel_string_generator_regex(ctx, hegel_lean_view(pattern), full_match,
             alphabet, &generator);
         if (rc != HEGEL_OK) goto done;
     }
@@ -141,7 +141,7 @@ LEAN_EXPORT lean_obj_res lean_hegel_alphabet(b_lean_obj_arg handle, uint64_t lo,
     lean_object *out = rc == HEGEL_OK
         ? lean_io_result_mk_ok(lean_mk_string_from_bytes(result.data, result.len))
         : hegel_lean_engine_error(s, rc);
-    hegel_generate_string_result_free(ctx, &result);
+    hegel_owned_string_free(ctx, &result);
     if (generator) hegel_string_generator_free(ctx, generator);
     if (alphabet) hegel_string_generator_free(ctx, alphabet);
     return out;
@@ -153,7 +153,7 @@ static void free_recursion(hegel_context_t *ctx, void *value) {
 LEAN_EXPORT lean_obj_res lean_hegel_recursion_new(b_lean_obj_arg handle,
     uint64_t depth, uint64_t leaves) {
     CASE();
-    HegelRecursion *recursion = NULL;
+    hegel_recursion_t *recursion = NULL;
     CHECK(hegel_new_recursion(ctx, tc, depth, leaves, &recursion));
     uint64_t id = hegel_lean_register_resource(s, recursion, free_recursion);
     if (id == 0) {
@@ -165,7 +165,7 @@ LEAN_EXPORT lean_obj_res lean_hegel_recursion_new(b_lean_obj_arg handle,
 LEAN_EXPORT lean_obj_res lean_hegel_recursion_action(b_lean_obj_arg handle,
     uint64_t id, uint32_t kind, uint64_t depth) {
     CASE();
-    HegelRecursion *recursion = hegel_lean_get_resource(s, id);
+    hegel_recursion_t *recursion = hegel_lean_get_resource(s, id);
     if (!recursion) return hegel_lean_error(HEGEL_E_INVALID_HANDLE, "Unknown recursion handle");
     bool branch = false;
     switch (kind) {

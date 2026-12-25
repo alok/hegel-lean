@@ -12,10 +12,17 @@ instance : ToString EngineError where
 opaque Session : NonemptyType
 instance : Nonempty Session.type := Session.property
 
+structure NativeFailure where
+  origin : String
+  blob : String
+  /-- The engine's evidence that this failure did not always reproduce; empty when it did. -/
+  caveat : String
+  deriving Repr, Inhabited
+
 structure NativeResult where
   status : Nat
   message : String
-  failures : Array (String × String)
+  failures : Array NativeFailure
   deriving Repr, Inhabited
 
 @[extern "lean_hegel_open"]
@@ -32,7 +39,8 @@ opaque close (s : @& Session.type) : EIO EngineError Unit
 @[extern "lean_hegel_next"]
 opaque next (s : @& Session.type) : EIO EngineError Bool
 @[extern "lean_hegel_complete"]
-opaque complete (s : @& Session.type) (status : UInt32) (origin : @& String) : EIO EngineError Unit
+opaque complete (s : @& Session.type) (status : UInt32) (origin : @& String)
+    (summary detail : @& String := "") : EIO EngineError Unit
 @[extern "lean_hegel_result"]
 opaque result (s : @& Session.type) : EIO EngineError NativeResult
 @[extern "lean_hegel_replay"]
@@ -90,6 +98,8 @@ opaque drainPoolEvents (s : @& Session.type) : EIO EngineError (Array NativePool
 
 @[extern "lean_hegel_output"]
 opaque output (s : @& Session.type) : EIO EngineError String
+/-- What the live case is for: 1 explicit, 2 reuse, 3 generate, 4 target, 5 shrink, 6 re-running a
+failure the engine already found; 0 before the first phase. -/
 @[extern "lean_hegel_phase"]
 opaque phase (s : @& Session.type) : EIO EngineError UInt32
 

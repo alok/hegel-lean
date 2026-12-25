@@ -1,24 +1,24 @@
 {
-  "version": "0.43.1",
-  "tag": "libhegel-v0.43.1",
-  "commit": "9a130bfde99005504b0004428e047803ac18d3a0",
-  "repository": "https://github.com/hegeldev/hegel-rust",
+  "version": "0.53.10",
+  "tag": "libhegel/0.53.10",
+  "commit": "8b15d3dab89bf34fb7a78ae2378b0dd56551350f",
+  "repository": "https://github.com/hegeldev/hegel",
   "assets": {
     "hegel.h": {
-      "url": "https://github.com/hegeldev/hegel-rust/releases/download/libhegel-v0.43.1/hegel.h",
-      "sha256": "39fe7b089ecb0aea5638bb28b50adfb59de4ecd86cc46fb9d71ced3428709add"
+      "url": "https://github.com/hegeldev/hegel/releases/download/libhegel%2F0.53.10/hegel.h",
+      "sha256": "a36b01c7ab57b312e4399b9cd6650a229f25dd7b4cf938cdc27bacee3d6535f9"
     },
     "libhegel-darwin-arm64.a": {
-      "url": "https://github.com/hegeldev/hegel-rust/releases/download/libhegel-v0.43.1/libhegel-darwin-arm64.a",
-      "sha256": "a3a7ce0cbc99cffb94738fe6b9c589ed632af3306b6501adecc686a0122f6cc5"
+      "url": "https://github.com/hegeldev/hegel/releases/download/libhegel%2F0.53.10/libhegel-darwin-arm64.a",
+      "sha256": "f58b9ac94938f37f6778c9c8e962766d31362703e37692967918d08062967fa2"
     },
     "libhegel-linux-amd64.a": {
-      "url": "https://github.com/hegeldev/hegel-rust/releases/download/libhegel-v0.43.1/libhegel-linux-amd64.a",
-      "sha256": "636277ef6c0a1520abeffc303f58fdf1683f0dba048afd76494a346bb366e2d8"
+      "url": "https://github.com/hegeldev/hegel/releases/download/libhegel%2F0.53.10/libhegel-linux-amd64.a",
+      "sha256": "ef599093c3157bc419da8494e0310a6e1b1a72351ae0842ae93e61ca295b52b6"
     },
     "libhegel-linux-arm64.a": {
-      "url": "https://github.com/hegeldev/hegel-rust/releases/download/libhegel-v0.43.1/libhegel-linux-arm64.a",
-      "sha256": "4ee09d79aa96c7584a9673293a0c5e2c1d354e50b3f76516c5bc6275748d4745"
+      "url": "https://github.com/hegeldev/hegel/releases/download/libhegel%2F0.53.10/libhegel-linux-arm64.a",
+      "sha256": "105402bf1f6bfd7f1b7860b9ac42e332933b5b7c5d46313b209776400f64b625"
     }
   }
 }

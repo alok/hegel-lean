@@ -15,7 +15,7 @@ open Hegel Hegel.Property
 def main : IO UInt32 := runTests hegel_suite%
 ```
 
-The frontend uses native **libhegel 0.43.1** and **Lean 4.37.1**. It includes typed generator
+The frontend uses native **libhegel 0.53.10** and **Lean 4.37.1**. It includes typed generator
 builders, finite enumeration and filtering, native recursion budgets, source-aware assertions,
 resource management, pools, sequential and concurrent state machines, forks, structured reports,
 and persistent replay. The [port inventory](scripts/port-api.json) maps the reference API's
@@ -165,7 +165,9 @@ a fork left open after a normal return is a malformed test. Early failure, disca
 cancels and settles open forks while preserving the original outcome and cleanup diagnostics.
 
 Choice streams can replay; real-time thread interleavings cannot be guaranteed to replay. When
-the engine reports a nondeterministic failure without a blob, the observed journal is retained.
+the engine sees a failure pass on a replay of the same choices, the outcome is `nondeterministic`:
+the report keeps the last failing execution's journal and the engine's evidence, and offers no
+blob. A concurrent failure that reproduces every time is an ordinary failure, shrunk and replayable.
 Cancellation uses Lean's cooperative task cancellation at draw and `Property.io` boundaries.
 A worker blocked forever inside foreign IO cannot be forcibly interrupted by Lean. Shared state
 must use suitable synchronization, and clone creation must occur in a consistent order.
@@ -174,10 +176,9 @@ must use suitable synchronization, and clone creation must occur in a consistent
 
 See the [v1 validation record](docs/validation.md) for suite coverage and the concrete audit fixes.
 The [v2 validation details](docs/lean-integration.md#validation) cover deriving, proof-carrying
-shrinking, test registration, and downstream Lake use. The [December 21 maintenance record](docs/maintenance-2026-12-21.md)
-covers the Lean 4.37.1 upgrade and review of libhegel 0.53.8. The
-[December 14 record](docs/maintenance-2026-12-14.md) retains the measured discovery
-improvement and observation-phase compatibility blocker from the earlier engine candidate.
+shrinking, test registration, and downstream Lake use. The [December 24 maintenance record](docs/maintenance-2026-12-24.md)
+covers the move from libhegel 0.43.1 to 0.53.10: what changed for callers, and how the two
+engines compare at finding and shrinking bugs.
 
 `lake test` executes the real pinned engine. Tests cover bounds, enumeration, native recursion,
 shrinking minima, exact replay, persistence, source identities, cleanup, pool lifecycle,
@@ -221,7 +222,7 @@ python3 scripts/test_downstream.py
 
 Review upstream changes and all platform results before accepting a new pin. Engine source,
 release tag, artifact URLs, and hashes are recorded in `engine-lock.json`; builds never silently
-follow upstream `main`. The current [engine source](https://github.com/hegeldev/hegel-rust/tree/9a130bfde99005504b0004428e047803ac18d3a0/hegel-c)
+follow upstream `main`. The current [engine source](https://github.com/hegeldev/hegel/tree/8b15d3dab89bf34fb7a78ae2378b0dd56551350f/libhegel)
 is pinned for inspection. New releases are discovered in the
 [engine monorepo](https://github.com/hegeldev/hegel/releases); legacy `libhegel-v*` tags
 remain available through `--tag`, and existing locked downloads keep their original URLs.

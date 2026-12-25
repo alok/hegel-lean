@@ -32,9 +32,10 @@ opaque machineNew (s : @& Session.type) (names : @& Array String) (groups : @& A
     (minWorkers maxWorkers steps : Int64) : EIO EngineError (MachineHandle.type × Nat)
 @[extern "lean_hegel_machine_close"]
 opaque machineClose (m : @& MachineHandle.type) : EIO EngineError Unit
+/-- Start a round: its group and how many workers the engine hands rules to, or `none` at the end. -/
 @[extern "lean_hegel_machine_group"]
 opaque machineGroup (s : @& Session.type) (m : @& MachineHandle.type) :
-    EIO EngineError (Option Nat)
+    EIO EngineError (Option (Nat × Nat))
 @[extern "lean_hegel_machine_rule"]
 opaque machineRule (s : @& Session.type) (m : @& MachineHandle.type) (worker : UInt64) :
     EIO EngineError (Option Nat)

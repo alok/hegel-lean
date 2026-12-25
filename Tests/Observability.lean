@@ -274,8 +274,16 @@ def run : IO Unit := do
   ) (some { onCase := fun c => noShrinkCases.modify (·.push c) })
     { settings with maxExamples := 50, phases := #[.generate], reportMultipleFailures := true }
   require (noShrinkRep.outcome == .failed) noShrinkRep.render
-  require ((← noShrinkCases.get).all (·.howGenerated == "generate"))
-    s!"Expected all cases labeled 'generate' with shrinking disabled, got {reprStr ((← noShrinkCases.get).map (·.howGenerated))}"
+  -- Nothing is a shrink probe when shrinking is off. The only other executions are the engine's
+  -- confirmations, each of which must re-run a failure that generation had already found.
+  let nsCases ← noShrinkCases.get
+  let (nsReplays, nsSearch) := nsCases.partition (·.howGenerated == "replay")
+  require (nsSearch.all (·.howGenerated == "generate"))
+    s!"Expected all search cases labeled 'generate' with shrinking disabled, got {reprStr (nsCases.map (·.howGenerated))}"
+  require (nsReplays.size == noShrinkRep.stats.confirmations && nsReplays.all fun again =>
+      nsSearch.any fun found => found.evaluationIndex < again.evaluationIndex &&
+        found.status == "failed" && again.status == "failed" && found.arguments == again.arguments)
+    s!"A confirmation did not repeat an earlier failure: {reprStr (nsCases.map fun c => (c.howGenerated, c.status, c.arguments))}"
 
   let singleFailCases ← IO.mkRef (#[] : Array ObservationCase)
   let singleFailRep ← checkWithSink "single-fail-shrink-transition" (do
@@ -289,8 +297,48 @@ def run : IO Unit := do
     | throw (IO.userError "Missing failing case in single-fail trace")
   require (sfCases[firstFailIdx]!.howGenerated == "generate")
     s!"Discovering failure must be labeled 'generate', got {sfCases[firstFailIdx]!.howGenerated}"
-  require (sfCases.size > firstFailIdx + 1 && sfCases[firstFailIdx + 1]!.howGenerated == "shrink")
-    "Post-failure probes with reportMultipleFailures=false should be labeled 'shrink'"
+  let sfLabels := sfCases.map fun c => (c.howGenerated, c.status, c.arguments)
+  -- The engine first confirms the discovery by repeating it exactly, then goes straight to shrinking.
+  -- With one failure to report, it never searches again.
+  let afterFailure := sfCases.extract (firstFailIdx + 1) sfCases.size
+  let confirmations := afterFailure.takeWhile (·.howGenerated == "replay")
+  let probes := afterFailure.extract confirmations.size afterFailure.size
+  require (confirmations.size > 0 && confirmations.all fun c =>
+      c.status == "failed" && c.arguments == sfCases[firstFailIdx]!.arguments)
+    s!"Confirmations must repeat the discovering case: {reprStr sfLabels}"
+  require (probes.size > 0 && probes[0]!.howGenerated == "shrink")
+    s!"Post-failure probes with reportMultipleFailures=false should be labeled 'shrink': {reprStr sfLabels}"
+  require (probes.all fun c => c.howGenerated == "shrink" ||
+      (c.howGenerated == "replay" && c.status == "failed"))
+    s!"Search cases after the only failure to report: {reprStr sfLabels}"
+  require (singleFailRep.stats.confirmations == (sfCases.filter (·.howGenerated == "replay")).size)
+    s!"stats.confirmations disagrees with the trace: {reprStr singleFailRep.stats}, {reprStr sfLabels}"
+  IO.println s!"ok: observability/{singleFailRep.stats.confirmations} engine confirmation replays counted apart from search"
+
+  -- A flaky failure passes when the engine re-runs it. That pass belongs to the confirmation, so it
+  -- must not appear as a generated case or add to any label, feature or validity count.
+  let flakyRuns ← IO.mkRef 0
+  let flakyCases ← IO.mkRef (#[] : Array ObservationCase)
+  let flakyRep ← checkWithSink "flaky-confirmation" (do
+    let n ← forAll! (Gen.nat 0 100)
+    let run ← flakyRuns.modifyGet fun k => (k, k + 1)
+    label "ran"
+    featureNat "n" n
+    assertProp! (run != 5)
+  ) (some { onCase := fun c => flakyCases.modify (·.push c) })
+    { settings with maxExamples := 20, reportMultipleFailures := false }
+  let fcs ← flakyCases.get
+  let passedAs (phase : String) := (fcs.filter fun c => c.status == "passed" && c.howGenerated == phase).size
+  require (passedAs "replay" > 0)
+    s!"Expected a passing confirmation, got {reprStr (fcs.map fun c => (c.howGenerated, c.status))}"
+  require (flakyRep.outcome == .nondeterministic || flakyRep.outcome == .error) flakyRep.render
+  require (flakyRep.stats.valid == passedAs "generate" + passedAs "shrink")
+    s!"A confirmation was counted as a valid case: {reprStr flakyRep.stats}"
+  let flakyGenerated := passedAs "generate"
+  require ((flakyRep.labels.find? (·.name == "ran")).any (·.count == flakyGenerated) &&
+      (flakyRep.features.find? (·.name == "n")).any (·.count == flakyGenerated))
+    s!"A confirmation contaminated generation statistics: {reprStr flakyRep.labels}, {reprStr flakyRep.features}, generated={flakyGenerated}"
+  IO.println "ok: observability/passing confirmations of a flaky failure stay out of generation statistics"
 
   -- `measure` must record duration even when its action aborts with a failure.
   let measCases ← IO.mkRef (#[] : Array ObservationCase)

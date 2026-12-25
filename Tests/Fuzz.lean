@@ -389,7 +389,7 @@ private def probes : List (String × Gen String × ProbeExpectation) := [
     .errorPrefix "libhegel (-5):"),
   ("regex unbalanced", Gen.regex "(", .errorPrefix "libhegel (-5):"),
   ("regex with literal NUL", Gen.regex "a\x00", .errorPrefix "libhegel (-5):"),
-  ("regex empty language", Gen.regex "[^\\s\\S]", .exhausted "Unsatisfiable:"),
+  ("regex empty language", Gen.regex "[^\\s\\S]", .errorPrefix "libhegel (-5): regex pattern"),
   ("domain 3", Gen.domain 3, .errorPrefix "Gen.domain:"),
   ("alphabet empty only", Alphabet.text (Alphabet.only "") 1 2, .validation "generator/alphabet"),
   ("alphabet min>max cp", Alphabet.text { minCodepoint := 9, maxCodepoint := 3 } 0 2,

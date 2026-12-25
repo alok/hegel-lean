@@ -64,7 +64,8 @@ structure Failure where
 structure Report where
   name : String
   outcome : Outcome
-  /-- Body executions during the campaign, including shrinking; excludes final report replay. -/
+  /-- Body executions during the campaign, including shrinking and the engine's own confirmation
+  replays (`Stats.confirmations`); excludes final report replay. -/
   evaluations : Nat := 0
   failures : Array Failure := #[]
   message : String := ""
@@ -117,7 +118,8 @@ def Report.toJson (report : Report) : Lean.Json :=
     ("stats", Lean.Json.mkObj [
       ("valid", Lean.Json.num report.stats.valid),
       ("invalid", Lean.Json.num report.stats.invalid),
-      ("overruns", Lean.Json.num report.stats.overruns)
+      ("overruns", Lean.Json.num report.stats.overruns),
+      ("confirmations", Lean.Json.num report.stats.confirmations)
     ]),
     ("failures", Lean.Json.arr failuresJson),
     ("labels", Lean.Json.arr (report.labels.map Telemetry.labelStatToJson)),
@@ -477,15 +479,16 @@ private def newSession (name : String) (settings : Settings) : IO Internal.Sessi
     engineIO (Internal.close session)
     throw e
 
-/-- The engine's C API takes failure origins as NUL-terminated strings. Origins that contain
-NUL, or that already look escaped, cross the boundary as hex-encoded UTF-8 behind a prefix,
-which keeps every Lean origin distinct and byte-exact. Other origins pass unchanged. -/
+/-- The engine rejects empty failure origins, and shows origins in diagnostics, where a NUL would
+end the text. Origins that are empty, contain NUL, or already look escaped cross the boundary as
+hex-encoded UTF-8 behind a prefix, which keeps every Lean origin distinct and byte-exact. Other
+origins pass unchanged. -/
 private def originEscape : String := "\x1bhegel-origin:"
 
 private def hexDigit (n : Nat) : Char := Char.ofNat (if n < 10 then 48 + n else 87 + n)
 
 private def engineOrigin (origin : String) : String :=
-  if origin.contains '\x00' || origin.startsWith originEscape then
+  if origin.isEmpty || origin.contains '\x00' || origin.startsWith originEscape then
     originEscape ++ String.ofList (origin.toUTF8.data.toList.flatMap fun byte =>
       [hexDigit (byte.toNat / 16), hexDigit (byte.toNat % 16)])
   else origin
@@ -503,6 +506,16 @@ private def leanOrigin (origin : String) : String := Id.run do
     let some lo := value digits[2 * i + 1]! | return origin
     bytes := bytes.push (hi * 16 + lo).toUInt8
   return (String.fromUTF8? bytes).getD origin
+
+/-- The one-line failure summary and full diagnostic the engine requires with a failing case.
+Neither may be empty, and the summary may not span lines. -/
+private def failureText (origin message : String) : String × String :=
+  let detail := if !message.isEmpty then message
+    else if !origin.isEmpty then origin else "property failed"
+  let summary := match detail.splitOn "\n" with
+    | first :: _ :: _ => first ++ " …"
+    | _ => detail
+  (summary, detail)
 
 private def execute (session : Internal.Session.type) (property : Property Unit)
     (settings : Settings) (traceObservations : Bool := false) : IO CaseResult := do
@@ -533,7 +546,8 @@ private def execute (session : Internal.Session.type) (property : Property Unit)
     | .discarded => 1
     | .overrun | .error => 2
     | .failed => 3
-  engineIO (Internal.complete session nativeStatus (engineOrigin caseResult.origin))
+  let (summary, detail) := failureText caseResult.origin caseResult.message
+  engineIO (Internal.complete session nativeStatus (engineOrigin caseResult.origin) summary detail)
   return { caseResult with cleanupDiagnostics }
 
 /-- Replay a recorded choice sequence once, returning observations from that exact execution. -/
@@ -617,6 +631,7 @@ def checkWithSink (name : String) (property : Property Unit)
       let mut sinkWarnings : Array HealthWarning := #[]
       while ← engineIO (Internal.next session) do
         let enginePhase ← engineIO (Internal.phase session)
+        let isReplay := enginePhase == 6
         let caseInShrink := if enginePhase != 0 then enginePhase == 5 else inShrink
         let caseHowGenerated := match enginePhase with
           | 1 => "explicit"
@@ -624,13 +639,15 @@ def checkWithSink (name : String) (property : Property Unit)
           | 3 => "generate"
           | 4 => "target"
           | 5 => "shrink"
+          | 6 => "replay"
           | _ => if inShrink then "shrink" else baseHowGenerated
         let startedNanos ← if traceObservations then IO.monoNanosNow else pure 0
         let result ← execute session property settings traceObservations
         let elapsedNanos ← if traceObservations then pure ((← IO.monoNanosNow) - startedNanos) else pure 0
         evaluations := evaluations + 1
-        match result.status with
-        | .passed =>
+        if isReplay then stats := { stats with confirmations := stats.confirmations + 1 }
+        match result.status, isReplay with
+        | .passed, false =>
           stats := { stats with valid := stats.valid + 1 }
           if !caseInShrink then
             genValid := genValid + 1
@@ -665,12 +682,12 @@ def checkWithSink (name : String) (property : Property Unit)
               let (hits, minPct, req) := coverAccum.getD entry.name (0, entry.minPercent, entry.required)
               coverAccum := coverAccum.insert entry.name
                 (hits + (if entry.met then 1 else 0), max minPct entry.minPercent, req || entry.required)
-        | .discarded => stats := { stats with invalid := stats.invalid + 1 }
-        | .overrun => stats := { stats with overruns := stats.overruns + 1 }
-        | .failed =>
+        | .discarded, false => stats := { stats with invalid := stats.invalid + 1 }
+        | .overrun, false => stats := { stats with overruns := stats.overruns + 1 }
+        | .failed, _ =>
           sawFailure := true
           observations := observations.filter (·.origin != result.origin) |>.push result
-        | .error => pure ()
+        | _, _ => pure ()
         if hasShrink && sawFailure &&
             (!settings.reportMultipleFailures || genValid >= settings.maxExamples.toNat) then
           inShrink := true
@@ -722,7 +739,6 @@ def checkWithSink (name : String) (property : Property Unit)
       let mut outcome := match result.status with
         | 0 => Outcome.passed
         | 1 => .failed
-        | 3 => .nondeterministic
         | _ => .error
       let mut failures := #[]
       let mut message := result.message
@@ -731,8 +747,23 @@ def checkWithSink (name : String) (property : Property Unit)
       if outcome == .passed && stats.valid == 0 then
         outcome := .error
         message := "No valid examples completed; the campaign cannot establish a passing result"
-      for (origin, blob) in result.failures do
+      for { origin, blob, caveat } in result.failures do
         let origin := leanOrigin origin
+        -- The engine saw this failure not reproduce, so replaying it once proves nothing. Its last
+        -- failing execution is the evidence, and no blob is offered as a deterministic replay.
+        if !caveat.isEmpty then
+          let observed := observations.find? (·.origin == origin)
+          outcome := if outcome == .failed then .nondeterministic else outcome
+          message := if message.isEmpty then caveat else message ++ "; " ++ caveat
+          failures := failures.push {
+            origin, blob := "", message := observed.map (·.message) |>.getD caveat
+            annotations := observed.map (·.annotations) |>.getD #[]
+            notes := observed.map (·.notes) |>.getD #[]
+            trace := observed.map (fun case => Trace.build case.notes case.events) |>.getD {}
+            evidence := match observed with
+              | some case => .observed case.toEvidence
+              | none => .diverged .missingReplayData }
+          continue
         if let some reason := skip then
           failures := failures.push {
             origin, blob, message := "Reconstruction was not attempted", annotations := #[]
@@ -740,16 +771,13 @@ def checkWithSink (name : String) (property : Property Unit)
         else if blob.isEmpty then
           let observed := observations.find? (·.origin == origin)
           let evidence := observed.map (·.toEvidence) |>.getD { message := "No replay blob" }
-          let status := if result.status == 3 && observed.isSome then
-            FailureEvidenceStatus.observed evidence else .diverged .missingReplayData
-          if !(result.status == 3 && observed.isSome) then
-            outcome := .error
-            message := "A deterministic engine failure had no replay data"
+          outcome := .error
+          message := "A deterministic engine failure had no replay data"
           failures := failures.push {
             origin, blob, message := evidence.message
             annotations := observed.map (·.annotations) |>.getD #[]
             notes := evidence.notes, trace := Trace.build evidence.notes evidence.events
-            evidence := status }
+            evidence := .diverged .missingReplayData }
         else
           let initialized ← (Internal.replay session blob).toBaseIO
           match initialized with
@@ -788,7 +816,7 @@ def checkWithSink (name : String) (property : Property Unit)
                   | some reason => .diverged reason
                   | none => .reconstructed rerun.toEvidence }
       let engineOutput ← engineIO (Internal.output session)
-      let reproduction := if result.status == 3 then Reproduction.unreproducible
+      let reproduction := if result.failures.any (!·.caveat.isEmpty) then Reproduction.unreproducible
         else if result.status == 1 &&
             !(settings.database.map toString |>.getD "").isEmpty then
           .stored (settings.databaseKey.getD name) else .unstored

@@ -98,4 +98,16 @@ these outcomes are never treated as passes. CI compiles the driver, while engine
 investigations run it explicitly. Each campaign uses 1,000 examples, no database, and a
 150,000-body-call guard. The seed count is bounded to 1–10,000.
 
-See the [October 12 results](maintenance-2026-10-12.md) for the measured baseline and candidate.
+See the [December 24 results](maintenance-2026-12-24.md) for the current engine and the one before it.
+
+## Wider discovery diagnostic
+
+Three seeds say little about how often a bug is found. `Tests/DiscoverySweep.lean` repeats the two
+default-discovery probes and the adjacent-integer property over many seeds and counts the misses:
+
+```sh
+lake exe hegel_discovery_sweep           # 200 seeds, 1,000 examples each, JSONL output
+lake exe hegel_discovery_sweep 20 20000  # fewer seeds, longer campaigns
+```
+
+A miss is a measurement, not a failure, so the process exits 1 only for an engine error.

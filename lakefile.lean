@@ -52,6 +52,9 @@ lean_exe hegel_maciver_tests where
 lean_exe hegel_adjacent_sweep where
   root := `Tests.AdjacentSweep
 
+lean_exe hegel_discovery_sweep where
+  root := `Tests.DiscoverySweep
+
 lean_exe hegel_generator_tests where
   root := `Tests.GeneratorsMain
 

@@ -106,7 +106,10 @@ def readEntry (record : String) : Except String Entry := do
   -- Inside a JSON string the quotes would be escaped, so this only matches a drawn float.
   let record := record.replace "\"value\":-0.0," "\"value\":[\"float\",9223372036854775808],"
   let metadata ← (← Json.parse record).getObjVal? "metadata"
-  let choices ← (← (← metadata.getObjVal? "choice_nodes").getArr?).mapM readChoice
+  let nodes ← metadata.getObjVal? "choice_nodes"
+  if nodes.isNull then throw "it does not list the case's choices, which the engine does only when \
+    HEGEL_EXPERIMENTAL_OBSERVABILITY_CHOICES is 1 before its first run in the process"
+  let choices ← (← nodes.getArr?).mapM readChoice
   let spans ← (← (← metadata.getObjVal? "choice_spans").getArr?).filterMapM fun span => do
     match span with
     | .arr #[.str label, start, stop, _] =>
@@ -362,10 +365,7 @@ private def runCase (session : Internal.Session.type) (property : Property Unit)
           features := if options.novelty then fresh else #[], comparisons := pairs } }
   return (search, if more then .more else .done)
 
-/-- Search with coverage guidance, then shrink and report the first failure as `check` does.
-Labels, `cover` requirements, observation files and Tyche output belong to `check`; settings that
-ask for them are refused rather than ignored. -/
-def checkGuided (name : String) (property : Property Unit) (settings : Settings := {})
+private def search (name : String) (property : Property Unit) (settings : Settings := {})
     (options : GuidedOptions := {}) : IO GuidedReport := do
   let refuse (message : String) : GuidedReport :=
     { report := { name, outcome := .error, evaluations := 0, message } }
@@ -383,7 +383,9 @@ def checkGuided (name : String) (property : Property Unit) (settings : Settings 
     let random ← Internal.newSession name (keepRecords := true)
       { settings with phases := settings.phases.filter (· != .shrink) }
     let mut search : Search := {}
-    let mut state := settings.seed.getD (← IO.monoNanosNow).toUInt64
+    let clock ← IO.monoNanosNow
+    let mut state := settings.seed.getD <|
+      if settings.derandomize then Guided.fnv key.toUTF8 else clock.toUInt64
     let mut failed : Option (Array Guided.Value) := none
     let mut byMutation := false
     let mut problem := ""
@@ -467,5 +469,13 @@ def checkGuided (name : String) (property : Property Unit) (settings : Settings 
         else ""
       return summary { name, outcome, message, evaluations := search.searched, stats := search.stats }
   finally IO.FS.removeDirAll scratch
+
+/-- Search with coverage guidance, then shrink and report the first failure as `check` does.
+Labels, `cover` requirements, observation files and Tyche output belong to `check`; settings that
+ask for them are refused rather than ignored. -/
+def checkGuided (name : String) (property : Property Unit) (settings : Settings := {})
+    (options : GuidedOptions := {}) : IO GuidedReport := do
+  try search name property settings options
+  catch e => return { report := { name, outcome := .error, evaluations := 0, message := toString e } }
 
 end Hegel

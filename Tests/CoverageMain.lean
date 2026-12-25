@@ -106,6 +106,30 @@ def main : IO Unit := do
   finally IO.FS.removeDirAll database
   IO.println "ok: a failure is stored where check looks"
 
+  -- The budget counts valid cases, as `check` does.
+  let picky ← checkGuided "picky" (do if (← draw (Gen.nat 0 3)) != 0 then discard) (settings 7 200)
+  require (picky.report.outcome == .passed && picky.report.stats.valid == 200 &&
+    picky.searched > 400) picky.report.render
+  let unused ← checkGuided "empty-alphabet" (do
+    let _ ← draw (Gen.text { maxSize := 0, minCodepoint := 0xd800, maxCodepoint := 0xdfff })
+    let _ ← draw (Gen.int 0 (2 ^ 300))) (settings 7 500)
+  require (unused.report.outcome == .passed) unused.report.render
+
+  -- Old mutants must not come back with later batches, and the ends that the engine draws for
+  -- unfinished mutants must differ from batch to batch.
+  let drawn ← IO.mkRef (#[] : Array Nat)
+  let recorded : Property Unit := do
+    let n ← draw (Gen.nat 0 (2 ^ 62))
+    drawn.modify (·.push n)
+    assertThat (CoverageTargets.distance n 0 == n) "distance"
+  let spread ← checkGuided "spread" recorded (settings 7 6400)
+  let mut distinct : Std.HashSet Nat := {}
+  for n in ← drawn.get do distinct := distinct.insert n
+  require (spread.mutated * 2 ≤ spread.searched && spread.mutated > 2000)
+    s!"{spread.mutated} mutants of {spread.searched}"
+  require (distinct.size > 4000) s!"Only {distinct.size} distinct cases of {spread.searched}"
+  IO.println s!"ok: at most half the cases are mutants ({spread.mutated} of {spread.searched}, {distinct.size} distinct)"
+
   let noDraws ← checkGuided "no-draws" (pure ()) (settings 7 500)
   require (noDraws.report.outcome == .passed) noDraws.report.render
   let discards ← checkGuided "discards" (do let _ ← draw Gen.bool; discard) (settings 7 500)
@@ -118,6 +142,12 @@ def main : IO Unit := do
     if (← calls.modifyGet fun n => (n + 1, n + 1)) == 50 then failure "once" "once"
   let flaky ← checkGuided "flaky" once (settings 7 500)
   require (flaky.report.outcome == .nondeterministic) flaky.report.render
+  let leaky : Property Unit := do
+    let n ← draw (Gen.nat 0 1000)
+    resource_ (pure ()) fun _ => if n > 500 then throw (IO.userError "stuck") else pure ()
+    if n > 500 then discard
+  let leaked ← checkGuided "cleanup" leaky (settings 7 200)
+  require (leaked.report.outcome == .error) leaked.report.render
   let refused ← checkGuided "cover" (pure ()) { settings 7 with failOnUncovered := true }
   require (refused.report.outcome == .error && refused.searched == 0) refused.report.render
-  IO.println "ok: empty, discarding, broken and flaky properties are not passes"
+  IO.println "ok: empty, discarding, broken, flaky and leaking properties are not passes"

@@ -12,7 +12,9 @@ The code under test must be compiled with branch counters. In a lakefile, give i
 from the ones that reached new branches. Cases are mutated as sequences of typed engine choices, so
 every mutant is still a value the generator can produce, and a failure shrinks, replays and reports
 exactly as one found by `check`. Counters are global to the process: run one guided search at a
-time. This module is not imported by `Hegel`, and its interface may change. -/
+time. In a program with instrumented code the engine also records every case's choices, which makes
+plain `check` runs slower there; setting `HEGEL_EXPERIMENTAL_OBSERVABILITY_CHOICES=0` avoids that and
+turns guided search off. This module is not imported by `Hegel`, and its interface may change. -/
 
 namespace Hegel
 open Internal (engineIO)
@@ -42,7 +44,7 @@ structure Entry where
   /-- What it was the first to reach. -/
   features : Array Nat := #[]
   /-- Operands `(a, b)` of comparisons in the code under test that came out unequal. -/
-  comparisons : Array (Int × Int) := #[]
+  comparisons : Array (UInt64 × UInt64) := #[]
   deriving Inhabited
 
 /-! ### Reading the engine's records -/
@@ -173,7 +175,7 @@ def store (database : System.FilePath) (key : String) (choices : Array Value) : 
 /-- SplitMix64. -/
 abbrev Random := StateM UInt64
 
-private def next : Random UInt64 := modifyGet fun (state : UInt64) =>
+def next : Random UInt64 := modifyGet fun (state : UInt64) =>
   let state := state + 0x9e3779b97f4a7c15
   let z := (state ^^^ (state >>> 30)) * 0xbf58476d1ce4e5b9
   let z := (z ^^^ (z >>> 27)) * 0x94d049bb133111eb
@@ -182,7 +184,11 @@ private def next : Random UInt64 := modifyGet fun (state : UInt64) =>
 private def below (n : Nat) : Random Nat := do
   if n ≤ 1 then return 0
   else if n < 2 ^ 32 then return (← next).toNat % n
-  else return ((← next).toNat * 2 ^ 64 + (← next).toNat) % n
+  else
+    let mut value := (← next).toNat
+    -- 64 bits more than `n` has, so that the remainder is close to uniform.
+    for _ in [:n.log2 / 64 + 1] do value := value * 2 ^ 64 + (← next).toNat
+    return value % n
 
 private def pick [Inhabited α] (xs : Array α) : Random α := return xs[← below xs.size]!
 
@@ -214,6 +220,7 @@ private def mutateValue (value : Value) : Random Value := do
     | 1 => return .bytes (bytes.extract 0 at_ ++ bytes.extract (at_ + 1) bytes.size)
     | _ => return .bytes (if bytes.isEmpty then bytes else bytes.set! at_ byte)
   | .text points alphabet =>
+    if alphabet.isEmpty then return value
     let at_ ← below points.size
     let (lo, hi) ← pick alphabet
     let point := lo + (← below (hi - lo + 1).toNat).toUInt32
@@ -226,6 +233,10 @@ private def mutateValue (value : Value) : Random Value := do
 /-- Replace a drawn value that the code under test compared with something by that something. -/
 private def matchComparison (entry : Entry) (choices : Array Value) : Random (Array Value) := do
   let (a, b) ← pick entry.comparisons
+  -- The hooks see machine words, which may stand for signed numbers.
+  let signed := (← below 2) == 0
+  let read (word : UInt64) : Int := if signed then word.toInt64.toInt else word.toNat
+  let (a, b) := (read a, read b)
   let (left, right) := if (← below 2) == 0 then (a, b) else (b, a)
   let wanted := right + (← pick #[0, 0, 0, 1, -1])
   let mut places := #[]
@@ -340,10 +351,11 @@ private def runCase (session : Internal.Session.type) (property : Property Unit)
   engineIO Internal.coverageReset
   let result ← Internal.execute session property settings
   let (_, fresh) ← engineIO Internal.coverageCommit
-  let keep := if options.novelty then !fresh.isEmpty else search.searched % 128 == 0
+  let keep := if options.novelty then !fresh.isEmpty else search.searched % 127 == 0
   let compared ← if keep && options.comparisons then engineIO Internal.coverageComparisons else pure #[]
   let more ← engineIO (Internal.next session)
-  let stopped := result.status == .failed || result.status == .error
+  let stopped := result.status == .failed || result.status == .error ||
+    !result.cleanupDiagnostics.isEmpty
   let mut search := { search with
     searched := search.searched + 1
     mutated := search.mutated + (if mutated then 1 else 0)
@@ -359,7 +371,7 @@ private def runCase (session : Internal.Session.type) (property : Property Unit)
     | .ok entry =>
       if stopped then return (search, .stop entry.choices)
       let pairs := (Array.range (compared.size / 2)).map fun i =>
-        (compared[2 * i]!.toInt64.toInt, compared[2 * i + 1]!.toInt64.toInt)
+        (compared[2 * i]!, compared[2 * i + 1]!)
       search := { search with
         corpus := search.corpus.push { entry with
           features := if options.novelty then fresh else #[], comparisons := pairs } }
@@ -378,8 +390,6 @@ private def search (name : String) (property : Property Unit) (settings : Settin
   let scratch ← IO.FS.createTempDir
   try
     engineIO (Internal.coverageForget options.distances)
-    let batchDirectory := Guided.keyDirectory scratch key
-    IO.FS.createDirAll batchDirectory
     let random ← Internal.newSession name (keepRecords := true)
       { settings with phases := settings.phases.filter (· != .shrink) }
     let mut search : Search := {}
@@ -389,13 +399,14 @@ private def search (name : String) (property : Property Unit) (settings : Settin
     let mut failed : Option (Array Guided.Value) := none
     let mut byMutation := false
     let mut problem := ""
+    let mut batches := 0
     let mut tried : Std.HashSet UInt64 := {}
     try
       let mut live ← engineIO (Internal.next random)
       if !live then problem := (← engineIO (Internal.result random)).message
-      while live && failed.isNone && search.searched < budget do
+      while live && failed.isNone && search.stats.valid < budget do
         for _ in [:max 1 options.randomBetween] do
-          if search.searched ≥ budget then break
+          if search.stats.valid ≥ budget then break
           let (after, step) ← runCase random property settings options false search
           search := after
           match step with
@@ -408,7 +419,13 @@ private def search (name : String) (property : Property Unit) (settings : Settin
         if !live || failed.isSome || search.corpus.isEmpty || options.batch == 0 then continue
         let weights ← search.corpus.mapM fun entry => do
           return 1.0 / (max 1 (← engineIO (Internal.coverageRarity entry.features))).toFloat
-        for i in [:min options.batch (budget - search.searched)] do
+        -- At the end of a run the engine moves what it replayed to a second list, and replays that
+        -- too in the next run. A new database each time keeps old mutants from coming back.
+        batches := batches + 1
+        let database := scratch / toString batches
+        let batchDirectory := Guided.keyDirectory database key
+        IO.FS.createDirAll batchDirectory
+        for i in [:min options.batch (budget - search.stats.valid)] do
           let mut bytes := ByteArray.empty
           for _ in [:4] do
             let ((choices, open_), after) :=
@@ -421,26 +438,31 @@ private def search (name : String) (property : Property Unit) (settings : Settin
             tried := after
             if !known then break
           IO.FS.writeBinFile (batchDirectory / toString i) bytes
+        -- The engine draws the ends of open mutants from this seed, so it must differ too.
+        let (seed, after) := Guided.next.run state
+        state := after
         let batch ← Internal.newSession name (keepRecords := true) { settings with
-          database := some scratch, databaseKey := some key, phases := #[.reuse]
+          seed := some seed, derandomize := false
+          database := some database, databaseKey := some key, phases := #[.reuse]
           suppressHealthChecks := 15, reportMultipleFailures := false }
         try
           let mut more ← engineIO (Internal.next batch)
-          while more && failed.isNone && search.searched < budget do
+          while more && failed.isNone && search.stats.valid < budget do
             let (after, step) ← runCase batch property settings options true search
             search := after
             match step with
             | .more => pure ()
             | .done => more := false
             | .stop choices => failed := some choices; byMutation := true
-        finally engineIO (Internal.close batch)
+        finally
+          engineIO (Internal.close batch)
+          IO.FS.removeDirAll database
     finally engineIO (Internal.close random)
     let summary (report : Report) : GuidedReport := {
       report, searched := search.searched, mutated := search.mutated
       corpus := search.corpus.size, features := search.features, foundByMutation := byMutation }
     match failed with
     | some choices =>
-      IO.FS.removeDirAll batchDirectory
       let database := settings.database.getD scratch
       Guided.store database key choices
       let report ← check name property

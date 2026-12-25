@@ -11,7 +11,7 @@ probe names (default all).
   `guided`        guided search on branch counters and comparison operands
   `distance`      `guided`, and a comparison that came nearer to equal than ever counts as new
   `blind`         the control for `guided`: the same mutants and operands, from a corpus that keeps
-                  every 128th case instead of those that reached something new
+                  every 127th case instead of those that reached something new
 -/
 
 open Hegel Hegel.Property Lean

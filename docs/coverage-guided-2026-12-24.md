@@ -65,3 +65,16 @@ Budget as before, at fresh seeds, 200 to 299. Predictions:
 2. `distance` loses to `guided` on `guards`: more cases look new, so effort spreads out.
 3. `blind` does far worse than `guided` on `guards`, `utf8-overlong` and `keypad-lock`, and as well
    on `magic-32-bit`, where one operand is the whole answer.
+
+## Why both were run again
+
+A review of the code after those runs found defects in the search itself, not in the plan:
+
+- The engine kept each batch's mutants on a second list and replayed up to 50 of them with the next
+  batch, so about 40% of mutants were repeats and random search got 37% of the cases, not half.
+- Every batch used the same engine seed, so the ends it drew for unfinished mutants repeated.
+- A failed resource cleanup in a discarded case was lost, and `maxExamples` counted discarded cases,
+  which `check` does not.
+
+All are fixed, each with a test. The final comparison repeats every method on every probe with the
+fixed version, at seeds not used before, 300 to 399. The predictions stay as they are.

@@ -26,7 +26,10 @@ static size_t region_count;
    many cases since the last forget have reached each. */
 static uint32_t *reached;
 static size_t counters;
-static size_t feature_count(void) { return 8 * counters + SITES * DISTANCES; }
+/* The counters the current campaign knows, set by forget. Loading another instrumented library adds
+   counters, which wait for the next campaign. */
+static size_t known_counters;
+static size_t feature_count(void) { return 8 * known_counters + SITES * DISTANCES; }
 
 /* The smallest difference at each comparison site: in this case, and in any since the last forget.
    One more than the difference's bits, so that 0 means none. */
@@ -93,7 +96,9 @@ LEAN_EXPORT lean_obj_res lean_hegel_coverage_counters(void) {
 }
 /* Start a campaign: no feature has been seen. */
 LEAN_EXPORT lean_obj_res lean_hegel_coverage_forget(uint8_t distances) {
-    if (!reached) {
+    if (!reached || known_counters != counters) {
+        free(reached);
+        known_counters = counters;
         reached = malloc(feature_count() * sizeof *reached);
         if (!reached) lean_internal_panic_out_of_memory();
     }
@@ -118,6 +123,7 @@ LEAN_EXPORT lean_obj_res lean_hegel_coverage_commit(void) {
         for (uint8_t *p = regions[i].start; p < regions[i].stop; ++p, ++at) {
             if (!*p) continue;
             ++hit;
+            if (at >= known_counters) continue;
             size_t feature = 8 * at + bucket(*p);
             if (reached && reached[feature]++ == 0)
                 fresh = lean_array_push(fresh, lean_unsigned_to_nat((unsigned)feature));
@@ -126,7 +132,7 @@ LEAN_EXPORT lean_obj_res lean_hegel_coverage_commit(void) {
     for (size_t site = 0; reached && use_distances && site < SITES; ++site) {
         uint8_t bits = nearest[site];
         if (!bits || (closest[site] && bits > closest[site])) continue;
-        size_t feature = 8 * counters + DISTANCES * site + (bits - 1);
+        size_t feature = 8 * known_counters + DISTANCES * site + (bits - 1);
         if (reached[feature]++ == 0)
             fresh = lean_array_push(fresh, lean_unsigned_to_nat((unsigned)feature));
         closest[site] = bits;
@@ -144,8 +150,8 @@ LEAN_EXPORT lean_obj_res lean_hegel_coverage_rarity(b_lean_obj_arg features) {
     for (size_t i = 0; i < lean_array_size(features); ++i) {
         size_t feature = lean_usize_of_nat(lean_array_get_core(features, i));
         if (!reached || feature >= feature_count()) continue;
-        if (feature >= 8 * counters) {
-            size_t rest = feature - 8 * counters;
+        if (feature >= 8 * known_counters) {
+            size_t rest = feature - 8 * known_counters;
             if (rest % DISTANCES + 1 > closest[rest / DISTANCES]) continue;
         }
         if (reached[feature] < least) least = reached[feature];

@@ -5,8 +5,8 @@ Status: experimental. `Hegel.Coverage` is not imported by `Hegel`.
 ## What it does
 
 `checkGuided` runs the engine's own random search. Between stretches of it, it runs cases mutated
-from earlier ones that reached a branch, or a hit count of a branch, that no case had reached.
-Half the cases stay random, so guidance can cost at most half the budget.
+from earlier ones that reached something new: a branch, a hit count of a branch, or a comparison nearer to
+equal than any before. Half the cases stay random, so guidance can cost at most half the budget.
 
 - Branches: the code under test is compiled with clang's 8-bit edge counters. Lean's own C goes
   through clang, so this needs only compiler flags on that library.
@@ -20,7 +20,130 @@ Half the cases stay random, so guidance can cost at most half the budget.
   example database, one engine run per batch of 64.
 - Failures: the failing choices go to `check`, which shrinks, replays and reports them as usual.
 
-## The comparison, as fixed before it was run
+## Result
+
+On 14 small programs with planted bugs, over 100 seeds of at most 20,000 cases each, the best guided
+method (`distance`, the default) was far ahead of random search on the seven bugs that random search
+missed most or all of the time, in cases and in time. On the seven that random search nearly always
+finds it needed from two fifths to one and a quarter times the cases, and two to ten times as long.
+
+Seeds of 100 that found the bug:
+
+| Bug | `random` | `target` | `mutate` | `guided` | `distance` | `blind` |
+|---|---:|---:|---:|---:|---:|---:|
+| `guards` | 0 | 0 | 68 | 100 | 100 | 0 |
+| `utf8-overlong` | 40 | 74 | 75 | 100 | 100 | 58 |
+| `keypad-lock` | 24 | 48 | 98 | 100 | 100 | 25 |
+| `peephole-optimizer` | 97 | 98 | 100 | 100 | 100 | 93 |
+| `magic-32-bit` | 0 | 0 | 0 | 100 | 100 | 100 |
+| `seventy-large` | 3 | 2 | 33 | 29 | 98 | 11 |
+| `dotted-quad` | 0 | 0 | 8 | 6 | 61 | 0 |
+| `limit-off-by-one` | 0 | 0 | 0 | 1 | 100 | 0 |
+| `bracket-depth` | 100 | 100 | 100 | 100 | 100 | 100 |
+| `float-mean` | 100 | 100 | 100 | 100 | 100 | 100 |
+| `adjacent-uint64` | 100 | 100 | 100 | 100 | 100 | 100 |
+| `sort-drops-duplicates` | 100 | 100 | 100 | 100 | 100 | 100 |
+| `leap-century` | 100 | 100 | 100 | 100 | 100 | 100 |
+| `frozen-account` | 100 | 100 | 100 | 100 | 100 | 100 |
+
+Cases per bug found:
+
+| Bug | `random` | `target` | `mutate` | `guided` | `distance` | `blind` |
+|---|---:|---:|---:|---:|---:|---:|
+| `guards` | – | – | 22,239 | 1,087 | 1,339 | – |
+| `utf8-overlong` | 38,802 | 11,249 | 13,824 | 2,918 | 2,042 | 24,109 |
+| `keypad-lock` | 71,699 | 28,920 | 4,699 | 2,900 | 1,974 | 69,755 |
+| `peephole-optimizer` | 6,017 | 5,635 | 2,679 | 2,281 | 2,265 | 7,384 |
+| `magic-32-bit` | – | – | – | 142 | 142 | 142 |
+| `seventy-large` | 658,094 | 993,978 | 48,472 | 55,521 | 3,573 | 173,946 |
+| `dotted-quad` | – | – | 238,495 | 319,593 | 22,045 | – |
+| `limit-off-by-one` | – | – | – | 1,992,535 | 4,706 | – |
+| `bracket-depth` | 204 | 223 | 83 | 81 | 82 | 147 |
+| `float-mean` | 5.0 | 5.0 | 5.0 | 5.0 | 5.0 | 5.0 |
+| `adjacent-uint64` | 154 | 144 | 113 | 78 | 80 | 63 |
+| `sort-drops-duplicates` | 7.9 | 7.9 | 7.9 | 7.9 | 7.9 | 7.9 |
+| `leap-century` | 195 | 159 | 223 | 236 | 247 | 280 |
+| `frozen-account` | 577 | 461 | 373 | 356 | 390 | 499 |
+
+Milliseconds per bug found:
+
+| Bug | `random` | `target` | `mutate` | `guided` | `distance` | `blind` |
+|---|---:|---:|---:|---:|---:|---:|
+| `guards` | – | – | 1,945 | 104 | 132 | – |
+| `utf8-overlong` | 1,203 | 503 | 1,919 | 431 | 322 | 3,625 |
+| `keypad-lock` | 2,534 | 1,238 | 765 | 511 | 370 | 11,819 |
+| `peephole-optimizer` | 279 | 306 | 543 | 516 | 537 | 1,434 |
+| `magic-32-bit` | – | – | – | 11 | 9.3 | 11 |
+| `seventy-large` | 24,183 | 48,060 | 9,158 | 11,336 | 871 | 31,884 |
+| `dotted-quad` | – | – | 16,541 | 23,212 | 1,737 | – |
+| `limit-off-by-one` | – | – | – | 239,656 | 647 | – |
+| `bracket-depth` | 7.1 | 10 | 13 | 17 | 15 | 24 |
+| `float-mean` | 0.5 | 0.5 | 3.9 | 4.4 | 4.6 | 3.8 |
+| `adjacent-uint64` | 5.8 | 6.7 | 15 | 11 | 13 | 9.5 |
+| `sort-drops-duplicates` | 0.6 | 0.7 | 3.3 | 3.6 | 3.6 | 2.4 |
+| `leap-century` | 4.4 | 5.1 | 18 | 22 | 24 | 27 |
+| `frozen-account` | 26 | 29 | 89 | 100 | 104 | 98 |
+
+Microseconds per case:
+
+| Bug | `random` | `target` | `mutate` | `guided` | `distance` | `blind` |
+|---|---:|---:|---:|---:|---:|---:|
+| `guards` | 22 | 32 | 87 | 95 | 99 | 93 |
+| `utf8-overlong` | 31 | 45 | 139 | 148 | 157 | 150 |
+| `keypad-lock` | 35 | 43 | 163 | 176 | 187 | 169 |
+| `peephole-optimizer` | 46 | 54 | 202 | 226 | 237 | 194 |
+| `magic-32-bit` | 20 | 28 | 63 | 78 | 66 | 75 |
+| `seventy-large` | 37 | 48 | 189 | 204 | 244 | 183 |
+| `dotted-quad` | 22 | 29 | 69 | 73 | 79 | 72 |
+| `limit-off-by-one` | 32 | 41 | 114 | 120 | 138 | 133 |
+| `bracket-depth` | 35 | 45 | 163 | 208 | 182 | 162 |
+| `float-mean` | 95 | 94 | 779 | 880 | 931 | 758 |
+| `adjacent-uint64` | 38 | 47 | 135 | 141 | 159 | 152 |
+| `sort-drops-duplicates` | 75 | 88 | 422 | 456 | 459 | 302 |
+| `leap-century` | 22 | 32 | 81 | 91 | 95 | 95 |
+| `frozen-account` | 45 | 62 | 239 | 282 | 266 | 196 |
+
+Per-seed counts are in [the results file](coverage-guided-results-2026-12-24.json).
+
+What does the work:
+
+- Coverage does, not the mutator. `blind` has the same mutants and operands without the feedback, and
+  does about as well as `random` on `guards`, `keypad-lock`, `dotted-quad` and `limit-off-by-one`.
+  Only `magic-32-bit` needs no feedback: one operand is the whole answer.
+- Branches alone (`mutate`) are not enough for bugs behind an exact number. Operands help when the
+  number compared is the number drawn, and distances when it is computed from what was drawn, as with
+  the digits of an address or a sum.
+- `seventy-large` is the MacIver discovery probe (70 of up to 100 elements at least 10) that both
+  engine versions miss in at least 199 of 200 seeds at 1,000 cases. Guided search finds it in 98 of
+  100 at 20,000, against 3 for random search, by following the assertion's own `count < 70`.
+- The engine's `target`, given the number of branches as a score, costs up to half as much again
+  per case and helps on two bugs of the 14. It needs nothing but the counters.
+
+What it does not show:
+
+- These programs are small and the bugs were planted by the author of the search. Whether it finds
+  bugs in real Lean code that random search misses is not tested.
+- A guided case takes three to ten times as long as a random one. Much of that is files: mutants reach
+  the engine through its example database on disk. A property that takes milliseconds to run would
+  not notice; these take microseconds.
+- Times are from one shared four-core Linux machine. Cases are exact for a seed; times are not.
+
+### The predictions
+
+| Prediction | Outcome |
+|---|---|
+| `guided` beats `random` on `guards`, `utf8-overlong`, `magic-32-bit`, `dotted-quad` | Yes, though `dotted-quad` only 6 to 0 |
+| `mutate` does no better than `random` on `magic-32-bit` | Yes, 0 and 0 |
+| At most twice the cases on the four easy bugs, and no help there | Yes, but for `adjacent-uint64`, where it halved them |
+| No help on `seventy-large` | Wrong: 29 to 3 |
+| Loses on time on easy bugs | Yes |
+| `distance` beats `guided` on `dotted-quad` and `seventy-large` | Yes, 61 to 6 and 98 to 29 |
+| `distance` loses to `guided` on `guards` | In cases, by a quarter; both find it every time |
+| `blind` far worse than `guided` on `guards`, `utf8-overlong`, `keypad-lock`, equal on `magic-32-bit` | Yes |
+
+## What was decided before each run
+
+### The first comparison
 
 Methods: `random` (the engine's search, as `check` runs it), `target` (the same, with the number of
 branches a case reached given to the engine as a score), `mutate` (guided, branch counters only),
@@ -44,7 +167,7 @@ Predictions:
 4. It does not help on `seventy-large`: hit counts are recorded in ranges, and 32 to 127 is one.
 5. A guided case costs several times a random one, so on easy bugs guidance loses on time.
 
-## The second comparison, as fixed before it was run
+### The second comparison
 
 The first comparison left two things to settle. `dotted-quad`, whose bug needs an octet of exactly
 256, stayed hard: the program compares the number, but what is drawn is its digits. And nothing yet
@@ -54,7 +177,7 @@ showed that the coverage feedback, not the mutator, did the work.
   difference, also counts as something new. The properties are now instrumented along with the code
   they test, so an assertion's own comparison can guide the search.
 - `blind` is the control. It has the same mutants, operands and random half as `guided`, but its
-  corpus is every 128th case instead of the cases that reached something new.
+  corpus is every 128th case (127th in the final run) instead of the cases that reached something new.
 
 `distance` was developed on `guards`, `dotted-quad` and `seventy-large` at seeds from 1000. Two new
 probes, `bracket-depth` and `limit-off-by-one`, were written after it was frozen.
@@ -66,7 +189,7 @@ Budget as before, at fresh seeds, 200 to 299. Predictions:
 3. `blind` does far worse than `guided` on `guards`, `utf8-overlong` and `keypad-lock`, and as well
    on `magic-32-bit`, where one operand is the whole answer.
 
-## Why both were run again
+### Why both were run again
 
 A review of the code after those runs found defects in the search itself, not in the plan:
 
@@ -77,4 +200,5 @@ A review of the code after those runs found defects in the search itself, not in
   which `check` does not.
 
 All are fixed, each with a test. The final comparison repeats every method on every probe with the
-fixed version, at seeds not used before, 300 to 399. The predictions stay as they are.
+fixed version, at seeds not used before, 300 to 399. The predictions stay as they are. Only the final
+run is reported above.

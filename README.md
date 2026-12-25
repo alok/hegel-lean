@@ -165,10 +165,10 @@ let result ← checkGuided "parser" property { maxExamples := 20000 }
 IO.println result.report.render
 ```
 
-It helps when a bug sits behind several conditions that random values seldom meet, and costs more
-time per case than it saves when random values meet them easily.
-[The comparison](docs/coverage-guided-2026-12-24.md) gives the numbers and the cases where it does
-not help. Its interface may change.
+On 14 small programs with planted bugs it was far ahead on the seven that random search missed most
+or all of the time, and two to ten times slower on the seven that random search finds anyway.
+[The comparison](docs/coverage-guided-2026-12-24.md) has the numbers and the limits: it has not been
+tried on bugs in real code yet. Its interface may change.
 
 ## Stateful and concurrent properties
 

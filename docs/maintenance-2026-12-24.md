@@ -95,3 +95,6 @@ panic safety, the concurrency watchdog, the downstream consumer, the release upd
 programs and the deliberate failure (`n = 5`). All 39 fixed MacIver regressions pass. Fuzz smoke:
 no failing generator properties; 200 random programs, 33 passed, 159 failed and replayed, 8
 exhausted, no harness bugs; 50 random machines, 38 passed, 12 failed and replayed.
+
+GitHub Actions passed the same steps on Linux x86-64, Linux ARM64 and macOS 15 ARM64 at `7f61335`
+before it went to `main`.

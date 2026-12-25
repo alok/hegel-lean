@@ -18,7 +18,29 @@ require «hegel-lean» from ''' + json.dumps(str(ROOT)) + '''
 lean_exe consumer where
   root := `Main
 lean_lib Consumer
+lean_lib Checked where
+  moreLeancArgs := #["-fsanitize-coverage=inline-8bit-counters,trace-cmp", "-include", ''' +
+        json.dumps(str(ROOT / 'c/hegel_instrument.h')) + ''']
+lean_exe guided where
+  root := `Guided
+lean_exe unguided where
+  root := `Unguided
 ''')
+    (dest / 'Checked.lean').write_text('''@[noinline] def checkedMagic (n : Nat) : Bool := n == 3735928559
+''')
+    guided = '''import Hegel.Coverage
+%s
+open Hegel Hegel.Property
+def main : IO UInt32 := do
+  let result ← checkGuided "magic" (do
+    assertThat (!checkedMagic (← draw (Gen.nat 0 4294967295))) "magic")
+    { database := none, seed := some 42, maxExamples := 5000 }
+  IO.println result.report.render
+  return if result.report.outcome == .failed then 1 else 2
+'''
+    (dest / 'Guided.lean').write_text(guided % 'import Checked')
+    (dest / 'Unguided.lean').write_text(
+        guided % 'def checkedMagic (n : Nat) : Bool := n == 3735928559')
     (dest / 'Consumer').mkdir()
     (dest / 'Consumer/Opaque.lean').write_text('''import Hegel
 namespace Consumer.Opaque
@@ -105,4 +127,12 @@ def main (args : List String) : IO UInt32 := do
     if failure.returncode != 1 or 'Draw 1: 5' not in failure.stdout + failure.stderr:
         raise SystemExit('Downstream generated failure did not shrink and exit 1:\n' +
                          failure.stdout + failure.stderr)
-    print('Downstream derivation, cross-module #genstats private ctors, HEGEL_FILTER, lake test, and failure exit code passed.')
+    for name, status, text in [
+            ('guided', 1, 'magic: Assertion failed'),
+            ('unguided', 2, 'No code in this process was compiled with coverage counters')]:
+        run = subprocess.run(['lake', 'exe', name], cwd=dest, capture_output=True, text=True,
+                             timeout=600)
+        if run.returncode != status or text not in run.stdout:
+            raise SystemExit(f'Downstream {name} search: exit {run.returncode}\n' +
+                             run.stdout + run.stderr)
+    print('Downstream derivation, cross-module #genstats private ctors, HEGEL_FILTER, lake test, failure exit code, and guided search passed.')

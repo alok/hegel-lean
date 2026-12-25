@@ -43,3 +43,25 @@ Predictions:
    `leap-century`, which random search finds quickly, and needs at most twice the cases there.
 4. It does not help on `seventy-large`: hit counts are recorded in ranges, and 32 to 127 is one.
 5. A guided case costs several times a random one, so on easy bugs guidance loses on time.
+
+## The second comparison, as fixed before it was run
+
+The first comparison left two things to settle. `dotted-quad`, whose bug needs an octet of exactly
+256, stayed hard: the program compares the number, but what is drawn is its digits. And nothing yet
+showed that the coverage feedback, not the mutator, did the work.
+
+- `distance` is `guided` where a comparison that comes nearer to equal than ever before, in bits of
+  difference, also counts as something new. The properties are now instrumented along with the code
+  they test, so an assertion's own comparison can guide the search.
+- `blind` is the control. It has the same mutants, operands and random half as `guided`, but its
+  corpus is every 128th case instead of the cases that reached something new.
+
+`distance` was developed on `guards`, `dotted-quad` and `seventy-large` at seeds from 1000. Two new
+probes, `bracket-depth` and `limit-off-by-one`, were written after it was frozen.
+
+Budget as before, at fresh seeds, 200 to 299. Predictions:
+
+1. `distance` finds `dotted-quad` and `seventy-large` in more seeds than `guided`.
+2. `distance` loses to `guided` on `guards`: more cases look new, so effort spreads out.
+3. `blind` does far worse than `guided` on `guards`, `utf8-overlong` and `keypad-lock`, and as well
+   on `magic-32-bit`, where one operand is the whole answer.

@@ -82,7 +82,16 @@ def account : Probe := { name := "frozen-account", property := do
   let commands ← draw (Gen.list command 0 20)
   assertThat (CoverageTargets.account commands ≥ 0) "account" }
 
+def brackets : Probe := { name := "bracket-depth", property := do
+  let text ← draw (Gen.list (Gen.nat 0 3) 0 24)
+  assertThat (balanced text 6 == balanced text 100) "brackets" }
+
+def limit : Probe := { name := "limit-off-by-one", property := do
+  let amounts ← draw (Gen.list (Gen.nat 0 300000) 0 8)
+  assertThat (withinLimit amounts == belowLimit amounts) "limit" }
+
 def all : Array Probe :=
-  #[guards, utf8, lock, optimizer, magic, seventy, mean, adjacent, sorting, address, date, account]
+  #[guards, utf8, lock, optimizer, magic, seventy, mean, adjacent, sorting, address, date, account,
+    brackets, limit]
 
 end CoverageProbes

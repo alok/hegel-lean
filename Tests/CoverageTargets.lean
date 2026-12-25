@@ -1,5 +1,5 @@
-/-! Small programs with planted bugs, compiled with branch counters. Only this module is
-instrumented: the properties that call it, Hegel itself and the engine are not. -/
+/-! Small programs with planted bugs. They and the properties that call them are compiled with branch
+counters; Hegel itself and the engine are not. -/
 
 namespace CoverageTargets
 
@@ -175,5 +175,25 @@ inductive Command where
     | .thaw => frozen := false
     | .close => if frozen && balance > 0 then closed := true
   return balance
+
+/-! The next two were written after comparison distances were added, for the same reason. -/
+
+/-- A bracket checker that keeps only six levels, and calls anything deeper balanced. -/
+@[noinline] def balanced (text : List Nat) (depthLimit : Nat) : Bool := Id.run do
+  let mut stack : List Nat := []
+  for c in text do
+    if c == 0 || c == 1 then
+      stack := c :: stack
+      if stack.length > depthLimit then return true
+    else
+      match stack with
+      | top :: rest => if top == c - 2 then stack := rest else return false
+      | [] => return false
+  return stack.isEmpty
+
+/-- A spending limit that is off by one: reaching it exactly is allowed. -/
+@[noinline] def withinLimit (amounts : List Nat) : Bool := amounts.foldl (· + ·) 0 ≤ 777777
+
+@[noinline] def belowLimit (amounts : List Nat) : Bool := amounts.foldl (· + ·) 0 < 777777
 
 end CoverageTargets

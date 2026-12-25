@@ -89,7 +89,7 @@ def main : IO Unit := do
   -- A comparison with a constant leaves no trace in branch counters, so without the operands the
   -- search must miss it. This also shows that the find above came from them.
   let unaided ← checkGuided "magic" CoverageProbes.magic.property (settings 7 5000)
-    { comparisons := false }
+    { comparisons := false, distances := false }
   require (unaided.report.outcome == .passed && unaided.searched == 5000 &&
     unaided.report.evaluations == 5000 && unaided.mutated > 1000) unaided.report.render
   IO.println "ok: a search that finds nothing passes and spends its whole budget"

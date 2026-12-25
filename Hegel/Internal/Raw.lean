@@ -114,11 +114,12 @@ opaque phase (s : @& Session.type) : EIO EngineError UInt32
 @[extern "lean_hegel_coverage_counters"]
 opaque coverageCounters : EIO EngineError Nat
 @[extern "lean_hegel_coverage_forget"]
-opaque coverageForget : EIO EngineError Unit
+opaque coverageForget (distances : Bool) : EIO EngineError Unit
 @[extern "lean_hegel_coverage_reset"]
 opaque coverageReset : EIO EngineError Unit
 /-- How many counters the case since the last reset moved, and the features that no case since the
-last forget had reached. A feature is a counter with a hit-count bucket. -/
+last forget had reached. A feature is a counter with a hit-count bucket or, if the forget asked for
+distances, a comparison whose operands came nearer to equal, in bits, than ever before. -/
 @[extern "lean_hegel_coverage_commit"]
 opaque coverageCommit : EIO EngineError (Nat × Array Nat)
 /-- How many cases since the last forget reached the rarest of these features. -/

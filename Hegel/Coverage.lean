@@ -298,6 +298,9 @@ structure GuidedOptions where
   randomBetween : Nat := 64
   /-- Also try values the code under test compared a drawn value with. -/
   comparisons : Bool := true
+  /-- Also count a case as new when a comparison in the code under test came nearer to equal than
+  it ever had, measured by how many bits the difference takes. -/
+  distances : Bool := true
   /-- When off, the corpus is a random sample of cases instead of those that reached something new.
   Only useful as an experiment's control, to see what the counters themselves contribute. -/
   novelty : Bool := true
@@ -334,7 +337,7 @@ private def runCase (session : Internal.Session.type) (property : Property Unit)
   engineIO Internal.coverageReset
   let result ← Internal.execute session property settings
   let (_, fresh) ← engineIO Internal.coverageCommit
-  let keep := if options.novelty then !fresh.isEmpty else search.searched % 32 == 0
+  let keep := if options.novelty then !fresh.isEmpty else search.searched % 128 == 0
   let compared ← if keep && options.comparisons then engineIO Internal.coverageComparisons else pure #[]
   let more ← engineIO (Internal.next session)
   let stopped := result.status == .failed || result.status == .error
@@ -374,7 +377,7 @@ def checkGuided (name : String) (property : Property Unit) (settings : Settings 
   let budget := settings.maxExamples.toNat
   let scratch ← IO.FS.createTempDir
   try
-    engineIO Internal.coverageForget
+    engineIO (Internal.coverageForget options.distances)
     let batchDirectory := Guided.keyDirectory scratch key
     IO.FS.createDirAll batchDirectory
     let random ← Internal.newSession name (keepRecords := true)

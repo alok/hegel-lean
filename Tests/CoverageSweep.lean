@@ -9,8 +9,9 @@ probe names (default all).
   `target`        the same, with the number of branches a case reached as a `target` score
   `mutate`        guided search on branch counters alone
   `guided`        guided search on branch counters and comparison operands
+  `distance`      `guided`, and a comparison that came nearer to equal than ever counts as new
   `blind`         the control for `guided`: the same mutants and operands, from a corpus that keeps
-                  every 32nd case instead of those that reached something new
+                  every 128th case instead of those that reached something new
 -/
 
 open Hegel Hegel.Property Lean
@@ -49,9 +50,10 @@ private def runOnce (method : String) (probe : CoverageProbes.Probe) (seed cases
   match method with
   | "random" => plain probe.property
   | "target" => plain (coverageScore probe.property)
-  | "mutate" => guided { comparisons := false }
-  | "guided" => guided {}
-  | "blind" => guided { novelty := false }
+  | "mutate" => guided { comparisons := false, distances := false }
+  | "guided" => guided { distances := false }
+  | "distance" => guided {}
+  | "blind" => guided { novelty := false, distances := false }
   | other => throw (IO.userError s!"Unknown method {other}")
 
 def main (args : List String) : IO UInt32 := do

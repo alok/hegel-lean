@@ -6,7 +6,7 @@ import Lean.Data.Json
 The code under test must be compiled with branch counters. In a lakefile, give its library
 
   `moreLeancArgs := #["-fsanitize-coverage=inline-8bit-counters,trace-cmp",
-      "-include", ".lake/packages/hegel-lean/c/hegel_instrument.h"]`
+      "-include", (__dir__ / ".lake/packages/hegel-lean/c/hegel_instrument.h").toString]`
 
 `checkGuided` then runs the engine's ordinary random search and, interleaved with it, cases mutated
 from the ones that reached new branches. Cases are mutated as sequences of typed engine choices, so
@@ -104,7 +104,7 @@ private partial def readChoice (json : Json) : Except String Value := do
 def readEntry (record : String) : Except String Entry := do
   -- Lean's JSON numbers have no negative zero, so spell it as the engine spells infinities and NaNs.
   -- Inside a JSON string the quotes would be escaped, so this only matches a drawn float.
-  let record := record.replace "\"value\":-0.0" "\"value\":[\"float\",9223372036854775808]"
+  let record := record.replace "\"value\":-0.0," "\"value\":[\"float\",9223372036854775808],"
   let metadata ← (← Json.parse record).getObjVal? "metadata"
   let choices ← (← (← metadata.getObjVal? "choice_nodes").getArr?).mapM readChoice
   let spans ← (← (← metadata.getObjVal? "choice_spans").getArr?).filterMapM fun span => do
@@ -298,6 +298,9 @@ structure GuidedOptions where
   randomBetween : Nat := 64
   /-- Also try values the code under test compared a drawn value with. -/
   comparisons : Bool := true
+  /-- When off, the corpus is a random sample of cases instead of those that reached something new.
+  Only useful as an experiment's control, to see what the counters themselves contribute. -/
+  novelty : Bool := true
   deriving Repr
 
 structure GuidedReport where
@@ -326,11 +329,13 @@ private inductive Step where
 /-- Run the live case, then move to the next one, which is when the engine hands over the record of
 the case just run. -/
 private def runCase (session : Internal.Session.type) (property : Property Unit)
-    (settings : Settings) (mutated comparisons : Bool) (search : Search) : IO (Search × Step) := do
+    (settings : Settings) (options : GuidedOptions) (mutated : Bool) (search : Search) :
+    IO (Search × Step) := do
   engineIO Internal.coverageReset
   let result ← Internal.execute session property settings
   let (_, fresh) ← engineIO Internal.coverageCommit
-  let compared ← if !fresh.isEmpty && comparisons then engineIO Internal.coverageComparisons else pure #[]
+  let keep := if options.novelty then !fresh.isEmpty else search.searched % 32 == 0
+  let compared ← if keep && options.comparisons then engineIO Internal.coverageComparisons else pure #[]
   let more ← engineIO (Internal.next session)
   let stopped := result.status == .failed || result.status == .error
   let mut search := { search with
@@ -342,7 +347,7 @@ private def runCase (session : Internal.Session.type) (property : Property Unit)
       | .discarded => { search.stats with invalid := search.stats.invalid + 1 }
       | .overrun => { search.stats with overruns := search.stats.overruns + 1 }
       | _ => search.stats }
-  if !fresh.isEmpty || stopped then
+  if keep || stopped then
     match Guided.readEntry (← engineIO (Internal.record session)) with
     | .error message => throw (IO.userError s!"Unreadable engine record: {message}")
     | .ok entry =>
@@ -350,7 +355,8 @@ private def runCase (session : Internal.Session.type) (property : Property Unit)
       let pairs := (Array.range (compared.size / 2)).map fun i =>
         (compared[2 * i]!.toInt64.toInt, compared[2 * i + 1]!.toInt64.toInt)
       search := { search with
-        corpus := search.corpus.push { entry with features := fresh, comparisons := pairs } }
+        corpus := search.corpus.push { entry with
+          features := if options.novelty then fresh else #[], comparisons := pairs } }
   return (search, if more then .more else .done)
 
 /-- Search with coverage guidance, then shrink and report the first failure as `check` does.
@@ -385,7 +391,7 @@ def checkGuided (name : String) (property : Property Unit) (settings : Settings 
       while live && failed.isNone && search.searched < budget do
         for _ in [:max 1 options.randomBetween] do
           if search.searched ≥ budget then break
-          let (after, step) ← runCase random property settings false options.comparisons search
+          let (after, step) ← runCase random property settings options false search
           search := after
           match step with
           | .more => pure ()
@@ -416,7 +422,7 @@ def checkGuided (name : String) (property : Property Unit) (settings : Settings 
         try
           let mut more ← engineIO (Internal.next batch)
           while more && failed.isNone && search.searched < budget do
-            let (after, step) ← runCase batch property settings true options.comparisons search
+            let (after, step) ← runCase batch property settings options true search
             search := after
             match step with
             | .more => pure ()

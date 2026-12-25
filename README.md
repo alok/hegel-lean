@@ -147,6 +147,29 @@ for ephemeral tests. `Settings` also controls phases, seed/derandomization, back
 stateful step count, clone depth, health checks, multiple failures, and engine output.
 `Report.evaluations` includes shrinking executions and excludes final evidence reconstruction.
 
+## Coverage-guided search (experimental)
+
+`import Hegel.Coverage` adds `checkGuided`, which mixes the engine's random search with mutants of
+cases that reached new branches of the code under test, and with values that code compared its
+inputs to. Failures shrink, replay and report as usual. The code under test needs branch counters,
+which are compiler flags on its library:
+
+```lean
+lean_lib MyCode where
+  moreLeancArgs := #["-fsanitize-coverage=inline-8bit-counters,trace-cmp",
+    "-include", (__dir__ / ".lake/packages/hegel-lean/c/hegel_instrument.h").toString]
+```
+
+```lean
+let result ← checkGuided "parser" property { maxExamples := 20000 }
+IO.println result.report.render
+```
+
+It helps when a bug sits behind several conditions that random values seldom meet, and costs more
+time per case than it saves when random values meet them easily.
+[The comparison](docs/coverage-guided-2026-12-24.md) gives the numbers and the cases where it does
+not help. Its interface may change.
+
 ## Stateful and concurrent properties
 
 `Stateful.Machine` combines initial state, weighted rules, and invariants. The native engine

@@ -4,10 +4,12 @@
    machine integers. The header adds comparisons of `Nat` and `Int`, which are pointers in C.
    Hegel needs no other part of the sanitizer runtimes. The hooks are weak, so a program that does
    link libFuzzer or a sanitizer keeps that library's versions, and sees no counters here. */
-#define _POSIX_C_SOURCE 200809L
 #include "hegel_lean.h"
 #include <stdlib.h>
 #include <string.h>
+
+/* POSIX; -std=c11 hides the header's declaration. */
+int setenv(const char *name, const char *value, int overwrite);
 
 #define MAX_REGIONS 256
 #define PAIRS 256 /* a power of two */

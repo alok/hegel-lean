@@ -121,7 +121,8 @@ What does the work:
 
 What it does not show:
 
-- The bugs were planted by the author of the search. It has found none in real code so far (below).
+- The bugs were planted by the author of the search. On real code it has found only bugs that random
+  search finds as quickly (below).
 - A guided case takes three to ten times as long as a random one. Much of that is files: mutants reach
   the engine through its example database on disk. A property that takes milliseconds to run would
   not notice; these take microseconds.
@@ -147,6 +148,35 @@ on purpose; one that writes mostly valid JSON would leave less to gain.
 
 The JSON and URI properties also check that a parsed value prints to text that parses to a value
 that prints the same. Guided search ran 3.2 million cases of each and found no failure.
+
+### Real bugs
+
+A hunt the same evening put 77 properties on Lean 4.37.1's own library (times, TOML, JSON, tries,
+diffs, containers, encodings) and nine on other libraries, and ran each with both searches. It found
+eight real bugs there, all shallow, and guided search had no advantage on any. The first cases of a guided run
+are random ones, and at these sizes that is nearly the whole run. Seeds that found each bug, the same
+number for both methods in every cell:
+
+| Bug in | 10 cases | 30 cases | 100 cases | 300 cases |
+|---|---:|---:|---:|---:|
+| floats printed as JSON | 39 of 40 | 40 | 40 | 40 |
+| longest prefix in a trie | 25 of 40 | 32 | 40 | 40 |
+| histogram behind a diff | 40 of 40 | 40 | 40 | 40 |
+| printing an empty TOML key | 40 of 40 | 40 | 40 | 40 |
+| printing a TOML time | 30 of 40 | 39 | 40 | 40 |
+| adding milliseconds | 39 of 40 | 40 | 40 | 40 |
+| setting milliseconds | 35 of 40 | 40 | 40 | 40 |
+| longest prefix, module copied and compiled with counters | 56 of 100 | 79 | 100 | |
+| histogram, module copied and compiled with counters | 100 of 100 | 100 | 100 | |
+| an XML printer, compiled with counters | 87 of 100 | 100 | 100 | 100 |
+
+In the first seven rows only the property and the generic code it specializes had counters, because
+the toolchain's library comes compiled without them. The rest had counters throughout. On copies of
+seven more structures compiled with counters (two tries, two persistent containers, diff, edit
+distance, strong components), 380,000 guided cases and as many random ones found nothing. So the
+advantage above holds for planted bugs behind rare conditions, and no real bug of that kind has turned
+up yet. The hunt's worst bugs came from differential tests against an independent program, outside
+HegelLean.
 
 ### The predictions
 

@@ -168,6 +168,7 @@ IO.println result.report.render
 On 14 small programs with planted bugs it was far ahead on the seven that random search missed most
 or all of the time, and two to ten times slower on the seven that random search finds anyway. On four
 parsers from Lean's own library it reached 23 to 87% more branches in the same time, and found no bug.
+On the eight real bugs found so far it did no better than random search.
 [The comparison](docs/coverage-guided-2026-12-24.md) has the numbers and the limits. Its interface may
 change.
 

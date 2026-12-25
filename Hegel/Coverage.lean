@@ -326,7 +326,9 @@ structure GuidedReport where
   searched : Nat := 0
   mutated : Nat := 0
   corpus : Nat := 0
-  /-- Distinct (branch, hit-count bucket) pairs reached. -/
+  /-- Distinct branches the search reached, of those in instrumented code. -/
+  branches : Nat := 0
+  /-- Everything that counted as new: branches, their hit counts, and nearer comparisons. -/
   features : Nat := 0
   /-- Whether a mutated case, not a random one, found the failure. -/
   foundByMutation : Bool := false
@@ -458,8 +460,9 @@ private def search (name : String) (property : Property Unit) (settings : Settin
           engineIO (Internal.close batch)
           IO.FS.removeDirAll database
     finally engineIO (Internal.close random)
+    let branches ← engineIO Internal.coverageBranches
     let summary (report : Report) : GuidedReport := {
-      report, searched := search.searched, mutated := search.mutated
+      report, branches, searched := search.searched, mutated := search.mutated
       corpus := search.corpus.size, features := search.features, foundByMutation := byMutation }
     match failed with
     | some choices =>

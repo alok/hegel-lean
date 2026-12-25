@@ -121,12 +121,32 @@ What does the work:
 
 What it does not show:
 
-- These programs are small and the bugs were planted by the author of the search. Whether it finds
-  bugs in real Lean code that random search misses is not tested.
+- The bugs were planted by the author of the search. It has found none in real code so far (below).
 - A guided case takes three to ten times as long as a random one. Much of that is files: mutants reach
   the engine through its example database on disk. A property that takes milliseconds to run would
   not notice; these take microseconds.
 - Times are from one shared four-core Linux machine. Cases are exact for a seed; times are not.
+
+### Real code
+
+`scripts/measure_real_code.py` copies four parsers from the pinned Lean toolchain's own library,
+compiles the copies with counters and feeds them random printable text (random bytes for LRAT). There
+is no planted bug, so the measure is how many distinct branches a run reaches. A guided case here
+takes about twice as long as a random one, so random search also gets twice the cases. Median of 20
+seeds, with the range:
+
+| Parser | Random, 20,000 cases | Random, 40,000 (same time) | Guided, 20,000 | Gain at the same time |
+|---|---:|---:|---:|---:|
+| JSON | 302 (252–322) | 322 (298–342) | 397 (358–434) | 23% |
+| URI | 931 (902–989) | 977 (941–1,026) | 1,242 (1,190–1,282) | 27% |
+| POSIX time zone | 316 (277–370) | 326 (287–392) | 440 (395–491) | 35% |
+| LRAT proof | 177 (157–224) | 205 (164–245) | 383 (264–467) | 87% |
+
+In all four the worst guided run reached more than the best random one. The generators here are naive
+on purpose; one that writes mostly valid JSON would leave less to gain.
+
+The JSON and URI properties also check that a parsed value prints to text that parses to a value
+that prints the same. Guided search ran 3.2 million cases of each and found no failure.
 
 ### The predictions
 

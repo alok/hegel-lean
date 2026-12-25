@@ -125,6 +125,9 @@ opaque coverageCommit : EIO EngineError (Nat × Array Nat)
 /-- How many cases since the last forget reached the rarest of these features. -/
 @[extern "lean_hegel_coverage_rarity"]
 opaque coverageRarity (features : @& Array Nat) : EIO EngineError Nat
+/-- How many counters any case since the last forget has moved. -/
+@[extern "lean_hegel_coverage_branches"]
+opaque coverageBranches : EIO EngineError Nat
 @[extern "lean_hegel_coverage_comparisons"]
 opaque coverageComparisons : EIO EngineError (Array UInt64)
 

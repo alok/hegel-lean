@@ -158,6 +158,13 @@ LEAN_EXPORT lean_obj_res lean_hegel_coverage_rarity(b_lean_obj_arg features) {
     }
     return lean_io_result_mk_ok(lean_unsigned_to_nat(least));
 }
+/* How many counters any case since the last forget has moved. */
+LEAN_EXPORT lean_obj_res lean_hegel_coverage_branches(void) {
+    unsigned count = 0;
+    for (size_t at = 0; reached && at < known_counters; ++at)
+        for (unsigned i = 0; i < 8; ++i) if (reached[8 * at + i]) { ++count; break; }
+    return lean_io_result_mk_ok(lean_unsigned_to_nat(count));
+}
 /* The unequal comparisons of the case since the last reset, as a flat array left, right, ... */
 LEAN_EXPORT lean_obj_res lean_hegel_coverage_comparisons(void) {
     lean_object *out = lean_mk_empty_array();
